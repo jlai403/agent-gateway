@@ -1,17 +1,18 @@
+import type { Logger } from "../log";
 import type { DiscordRest } from "./rest";
 import { startTypingTicker } from "./typing";
 
-/** Refcounted typing tickers per channel. Several concurrent `work` scopes on one
- *  channel keep a single ticker alive; it stops when the last scope ends. */
 export class TypingScopes {
   private readonly rest: DiscordRest;
   private readonly intervalMs: number;
+  private readonly logger: Logger | undefined;
   private readonly active = new Map<string, { count: number; stop: () => void }>();
   private readonly requestToChannel = new Map<string, string>();
 
-  constructor(rest: DiscordRest, intervalMs: number = 8000) {
+  constructor(rest: DiscordRest, intervalMs: number = 8000, logger?: Logger) {
     this.rest = rest;
     this.intervalMs = intervalMs;
+    this.logger = logger;
   }
 
   start(channelId: string, requestId: string): void {
@@ -21,7 +22,7 @@ export class TypingScopes {
       entry.count += 1;
       return;
     }
-    const stop = startTypingTicker(this.rest, channelId, this.intervalMs);
+    const stop = startTypingTicker(this.rest, channelId, this.intervalMs, this.logger);
     this.active.set(channelId, { count: 1, stop });
   }
 

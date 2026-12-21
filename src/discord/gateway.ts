@@ -3,7 +3,7 @@ import { createLogger, type Logger } from "../log";
 const DEFAULT_URL = "wss://gateway.discord.gg/?v=10&encoding=json";
 const BACKOFF_BASE_MS = 1000;
 const DEFAULT_BACKOFF_CAP_MS = 30_000;
-const IDENTIFY_PROPERTIES = { os: "linux", browser: "hucklenanny-gateway", device: "hucklenanny-gateway" };
+const IDENTIFY_PROPERTIES = { os: "linux", browser: "agent-gateway", device: "agent-gateway" };
 
 const OP_DISPATCH = 0;
 const OP_HEARTBEAT = 1;
@@ -12,6 +12,7 @@ const OP_HELLO = 10;
 const OP_HEARTBEAT_ACK = 11;
 
 export type ReadyUser = { id: string; username: string };
+export type SocketState = "stopped" | "connecting" | "ready" | "backoff";
 
 export type GatewayPresence = {
   status?: "online" | "idle" | "dnd" | "invisible";
@@ -24,8 +25,8 @@ export type GatewayOptions = {
   /** WSS endpoint; tests point this at a local mock. */
   url?: string;
   backoffCapMs?: number;
-  /** Initial presence advertised in IDENTIFY. Defaults to online with no activity. */
   presence?: GatewayPresence;
+  log?: Logger;
 };
 
 export type GatewayCallbacks = {
@@ -51,6 +52,7 @@ export class DiscordGateway {
   private lastSeq: number | null = null;
   private reconnectAttempts = 0;
   private stopped = true;
+  private state: SocketState = "stopped";
 
   constructor(opts: GatewayOptions, cb: GatewayCallbacks) {
     this.token = opts.token;
@@ -59,7 +61,11 @@ export class DiscordGateway {
     this.backoffCapMs = opts.backoffCapMs ?? DEFAULT_BACKOFF_CAP_MS;
     this.presence = opts.presence;
     this.cb = cb;
-    this.log = createLogger("discord");
+    this.log = opts.log ?? createLogger("discord");
+  }
+
+  get socketState(): SocketState {
+    return this.state;
   }
 
   start(): void {
@@ -72,6 +78,7 @@ export class DiscordGateway {
 
   stop(): void {
     this.stopped = true;
+    this.state = "stopped";
     this.clearHeartbeat();
     this.clearReconnect();
     this.ws?.close(1000, "gateway stopped");
@@ -79,10 +86,10 @@ export class DiscordGateway {
   }
 
   private openSocket(): void {
-    this.lastSeq = null; // no RESUME: a new session restarts the sequence
+    this.state = "connecting";
+    this.lastSeq = null;
     const ws = new WebSocket(this.url);
     this.ws = ws;
-    // identity guards: a replaced or stopped socket must not act for the live one
     ws.onmessage = (ev) => {
       if (this.ws === ws) this.handleFrame(ev.data);
     };
@@ -135,6 +142,7 @@ export class DiscordGateway {
 
   private handleReady(d: unknown): void {
     this.reconnectAttempts = 0;
+    this.state = "ready";
     const user = (d as { user?: unknown } | null)?.user;
     if (!isReadyUser(user)) {
       this.log.warn("READY carried no well-formed user");
@@ -156,6 +164,7 @@ export class DiscordGateway {
     this.clearHeartbeat();
     this.ws = null;
     if (this.stopped) return;
+    this.state = "backoff";
     const delayMs = Math.min(BACKOFF_BASE_MS * 2 ** this.reconnectAttempts, this.backoffCapMs);
     this.reconnectAttempts += 1;
     this.log.info(`gateway closed; reconnecting in ${delayMs}ms`);

@@ -1,8 +1,8 @@
 # discord-gateway — fork plan
 
-**Status:** design settled 2026-11-19. Implementation not started.
+**Status:** superseded by `docs/adr/0001-multi-agent-gateway.md` for the multi-agent design. Historical fork plan below.
 **Forked from:** `/root/development/hucklenanny/gateway/` (2,360 LOC incl. tests; ~640 LOC src).
-**Consumers:** `deal-finder-agent` (new), `hucklenanny` (migration later).
+**Consumers:** `deal-finder-agent` (renamed to chase), `hucklenanny`.
 
 ---
 
