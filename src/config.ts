@@ -1,11 +1,5 @@
-// Agent-agnostic gateway configuration. Loaded from a YAML file (path from
-// GATEWAY_CONFIG, default ./config/gateway.yaml). Nothing here knows about deals
-// or babies: every agent-specific fact arrives through the file.
-//
-// Secrets are referenced by env-var *name* ("tokenEnv": "DISCORD_TOKEN"), never
-// stored, so the config is safe to commit and review.
-
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 
@@ -29,6 +23,7 @@ export const INTENT_BITS: Readonly<Record<string, number>> = Object.freeze({
 });
 
 const IntentName = z.enum(Object.keys(INTENT_BITS) as [string, ...string[]]);
+const AgentIdSchema = z.string().regex(/^[a-z0-9][a-z0-9-]*$/);
 
 const AudioSchema = z
   .object({
@@ -60,6 +55,7 @@ const InboundSchema = z
 const InteractionsSchema = z
   .object({
     enabled: z.boolean().default(false),
+    host: z.string().min(1).optional(),
     path: z.string().default("/interactions"),
     url: z.string().url().optional(),
     prefix: z.string().min(1),
@@ -95,6 +91,7 @@ const LoggingSchema = z
 
 const ConfigSchema = z
   .object({
+    id: AgentIdSchema.optional(),
     discord: z
       .object({
         tokenEnv: z.string().min(1),
@@ -127,6 +124,7 @@ const ConfigSchema = z
   .strict();
 
 export type GatewayConfig = z.infer<typeof ConfigSchema>;
+export type AgentConfig = GatewayConfig & { id: string };
 
 function resolveEnv(name: string): string {
   const v = process.env[name];
@@ -152,7 +150,6 @@ export function loadConfig(path: string): GatewayConfig {
     if (!cfg.discord.applicationIdEnv) throw new Error(`invalid config ${path}: interactions.enabled requires discord.applicationIdEnv`);
     if (!cfg.discord.publicKeyEnv) throw new Error(`invalid config ${path}: interactions.enabled requires discord.publicKeyEnv`);
   }
-  // resolve env names up front so a missing secret fails at boot, not mid-request
   resolveEnv(cfg.discord.tokenEnv);
   if (cfg.interactions.enabled) {
     if (cfg.discord.applicationIdEnv) resolveEnv(cfg.discord.applicationIdEnv);
@@ -161,6 +158,51 @@ export function loadConfig(path: string): GatewayConfig {
   resolveEnv(cfg.inbound.authEnv);
   if (cfg.message.audio.mode === "transcribe" && cfg.message.audio.endpointEnv) resolveEnv(cfg.message.audio.endpointEnv);
   return cfg;
+}
+
+function isDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export function loadAgentConfigs(path: string): AgentConfig[] {
+  const directory = isDirectory(path);
+  const files = directory
+    ? readdirSync(path)
+        .filter((name) => /\.ya?ml$/.test(name))
+        .sort()
+        .map((name) => join(path, name))
+    : [path];
+  if (files.length === 0) throw new Error(`no agent configs found in ${path}`);
+
+  const agents: AgentConfig[] = files.map((file) => {
+    const cfg = loadConfig(file);
+    if (directory && !cfg.id) throw new Error(`invalid config ${file}: id is required in a config directory`);
+    return { ...cfg, id: cfg.id ?? "default" };
+  });
+
+  if (agents.length > 1 || directory) {
+    const ids = new Set<string>();
+    for (const agent of agents) {
+      if (ids.has(agent.id)) throw new Error(`duplicate agent id "${agent.id}"`);
+      ids.add(agent.id);
+    }
+    const tokens = new Map<string, string>();
+    for (const agent of agents) {
+      const token = secret(agent, agent.discord.tokenEnv);
+      const previous = tokens.get(token);
+      if (previous) throw new Error(`agents "${previous}" and "${agent.id}" share a Discord bot token`);
+      tokens.set(token, agent.id);
+      if (agent.interactions.enabled && !agent.interactions.host) {
+        throw new Error(`invalid config for agent "${agent.id}": interactions.enabled requires interactions.host`);
+      }
+    }
+  }
+
+  return agents;
 }
 
 export function intentsFrom(cfg: GatewayConfig): number {

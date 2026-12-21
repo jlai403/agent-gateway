@@ -14,14 +14,31 @@ const CHAT_ID_PREFIX = "discord:";
 export type AppDeps = {
   rest: DiscordRest;
   token: string;
-  /** Image tag, baked at build time. Reported by /health so a deploy can assert it. */
   version?: string;
-  /** Reported by /health: the worker's deploy gate no longer owns STT config. */
   sttConfigured?: boolean;
-  /** Refcounted typing tickers; created in index.ts and shared with the routes. */
   typingScopes?: TypingScopes;
-  /** When set, POST /interactions is mounted and routed through this handler. */
   interactions?: InteractionDeps;
+};
+
+export type AgentHealth = {
+  socket: string;
+  intents: number;
+  stt: boolean;
+  worker: string;
+  botId: string | null;
+};
+
+export type MultiAgentContext = {
+  id: string;
+  token: string;
+  rest: DiscordRest;
+  typingScopes?: TypingScopes;
+  interactions?: InteractionDeps;
+  health: () => AgentHealth;
+};
+
+export type MultiAppOptions = {
+  version?: string;
 };
 
 export function createApp(deps: AppDeps): Hono {
@@ -133,25 +150,161 @@ export function createApp(deps: AppDeps): Hono {
   return app;
 }
 
+function bearer(request: Request): string {
+  const auth = request.headers.get("Authorization") ?? "";
+  return auth.replace(/^Bearer\s+/i, "").trim();
+}
+
+function findContext(contexts: MultiAgentContext[], id: string): MultiAgentContext | undefined {
+  return contexts.find((ctx) => ctx.id === id);
+}
+
+export function createMultiAgentApp(contexts: MultiAgentContext[], opts: MultiAppOptions = {}): Hono {
+  const app = new Hono();
+  const version = opts.version ?? "dev";
+  const sha = process.env.GIT_SHA ?? null;
+
+  app.get("/health", (c) =>
+    c.json({
+      ok: true,
+      version,
+      sha,
+      agents: contexts.map((ctx) => ({ id: ctx.id, ...ctx.health() })),
+    }),
+  );
+
+  app.get("/agents/:id/health", (c) => {
+    const ctx = findContext(contexts, c.req.param("id"));
+    if (!ctx) return c.json({ error: "not found" }, 404);
+    if (bearer(c.req.raw) !== ctx.token) return c.json({ error: "unauthorized" }, 401);
+    return c.json({ ok: true, id: ctx.id, version, sha, ...ctx.health() });
+  });
+
+  app.post("/agents/:id/send", async (c) => {
+    const ctx = findContext(contexts, c.req.param("id"));
+    if (!ctx) return c.json({ error: "not found" }, 404);
+    if (bearer(c.req.raw) !== ctx.token) return c.json({ error: "unauthorized" }, 401);
+    const body = await c.req.json().catch(() => null);
+    if (!isSendBody(body)) return c.json({ error: "POST /agents/:id/send requires { chatId, body }" }, 400);
+    try {
+      const msg = await ctx.rest.sendMessage(channelIdOf(body.chatId), body.body);
+      return c.json({ sent: true, messageId: (msg as any)?.id ?? null });
+    } catch (err) {
+      return c.json({ error: errorText(err) }, 502);
+    }
+  });
+
+  app.patch("/agents/:id/messages/:channelId/:messageId", async (c) => {
+    const ctx = findContext(contexts, c.req.param("id"));
+    if (!ctx) return c.json({ error: "not found" }, 404);
+    if (bearer(c.req.raw) !== ctx.token) return c.json({ error: "unauthorized" }, 401);
+    const body = await c.req.json().catch(() => null);
+    if (typeof body !== "object" || body === null) return c.json({ error: "bad body" }, 400);
+    try {
+      await ctx.rest.editMessage(c.req.param("channelId"), c.req.param("messageId"), body as { content?: string; components?: unknown });
+      return c.json({ edited: true });
+    } catch (err) {
+      return c.json({ error: errorText(err) }, 502);
+    }
+  });
+
+  app.post("/agents/:id/react", async (c) => {
+    const ctx = findContext(contexts, c.req.param("id"));
+    if (!ctx) return c.json({ error: "not found" }, 404);
+    if (bearer(c.req.raw) !== ctx.token) return c.json({ error: "unauthorized" }, 401);
+    const body = await c.req.json().catch(() => null);
+    if (typeof body !== "object" || body === null) return c.json({ error: "bad body" }, 400);
+    const { channelId, messageId, emoji } = body as Record<string, unknown>;
+    if (typeof channelId !== "string" || typeof messageId !== "string" || typeof emoji !== "string") {
+      return c.json({ error: "requires { channelId, messageId, emoji }" }, 400);
+    }
+    try {
+      await ctx.rest.addReaction(channelId, messageId, emoji);
+      return c.json({ reacted: true });
+    } catch (err) {
+      return c.json({ error: errorText(err) }, 502);
+    }
+  });
+
+  app.post("/agents/:id/typing", async (c) => {
+    const ctx = findContext(contexts, c.req.param("id"));
+    if (!ctx) return c.json({ error: "not found" }, 404);
+    if (bearer(c.req.raw) !== ctx.token) return c.json({ error: "unauthorized" }, 401);
+    const body = await c.req.json().catch(() => null);
+    if (typeof body !== "object" || body === null) return c.json({ error: "bad body" }, 400);
+    const { channelId } = body as Record<string, unknown>;
+    if (typeof channelId !== "string") return c.json({ error: "requires { channelId }" }, 400);
+    try {
+      await ctx.rest.triggerTyping(channelId);
+      return c.json({ ok: true });
+    } catch (err) {
+      return c.json({ error: errorText(err) }, 502);
+    }
+  });
+
+  app.post("/agents/:id/work", async (c) => {
+    const ctx = findContext(contexts, c.req.param("id"));
+    if (!ctx) return c.json({ error: "not found" }, 404);
+    if (bearer(c.req.raw) !== ctx.token) return c.json({ error: "unauthorized" }, 401);
+    const body = await c.req.json().catch(() => null);
+    if (typeof body !== "object" || body === null) return c.json({ error: "bad body" }, 400);
+    const { channelId, requestId } = body as Record<string, unknown>;
+    if (typeof channelId !== "string" || typeof requestId !== "string") {
+      return c.json({ error: "requires { channelId, requestId }" }, 400);
+    }
+    ctx.typingScopes?.start(channelId, requestId);
+    return c.json({ ok: true });
+  });
+
+  app.post("/agents/:id/done", async (c) => {
+    const ctx = findContext(contexts, c.req.param("id"));
+    if (!ctx) return c.json({ error: "not found" }, 404);
+    if (bearer(c.req.raw) !== ctx.token) return c.json({ error: "unauthorized" }, 401);
+    const body = await c.req.json().catch(() => null);
+    if (typeof body !== "object" || body === null) return c.json({ error: "bad body" }, 400);
+    const { requestId, channelId } = body as Record<string, unknown>;
+    if (typeof requestId !== "string") return c.json({ error: "requires { requestId }" }, 400);
+    if (ctx.typingScopes) ctx.typingScopes.stop(typeof channelId === "string" ? channelId : "", requestId);
+    return c.json({ ok: true });
+  });
+
+  return app;
+}
+
+export function createPublicInteractionsApp(contexts: MultiAgentContext[]): Hono {
+  const app = new Hono();
+
+  app.all("*", async (c) => {
+    const url = new URL(c.req.url);
+    const host = (c.req.header("host") ?? url.host).split(":")[0].toLowerCase();
+    const path = url.pathname;
+    const ctx = contexts.find(
+      (candidate) =>
+        candidate.interactions?.host?.toLowerCase() === host &&
+        (candidate.interactions.path ?? "/interactions") === path,
+    );
+    if (!ctx?.interactions) return c.json({ error: "not found" }, 404);
+    if (c.req.method !== "POST") return c.json({ error: "method not allowed" }, 405);
+    return handleInteraction(ctx.interactions, c.req.raw);
+  });
+
+  return app;
+}
+
 export type HandleMessageDeps = {
   rest: DiscordRest;
   worker: WorkerClient;
   log: Logger;
-  /** The mention filter needs the bot's own user id (GET /users/@me at startup). */
   botUserId: string;
-  /** Null when STT is not configured: a voice note then gets the failure copy. */
   transcribe: Transcriber | null;
-  /** Message filter from config. Defaults to the nanny shape when absent. */
   filter?: MessageFilter;
-  /** Test seam; the default starts the real typing ticker. */
+  typingEnabled?: boolean;
+  voicePrefix?: string;
   startTicker?: typeof startTypingTicker;
 };
 
-/** The one user-facing failure for unreadable audio, kept in one place. */
 export const TRANSCRIBE_FAILED = "I couldn't transcribe that voice note — could you type it instead? 🎙️";
 
-// Only an explicit MESSAGE_CREATE is a new message: MESSAGE_UPDATE carries the same
-// author/mentions/content on the wire and would otherwise pass the shape filter twice.
 export async function handleMessage(deps: HandleMessageDeps, d: unknown, t?: string): Promise<void> {
   if (t !== "MESSAGE_CREATE") {
     deps.log.debug(`ignoring a ${t ?? "untyped"} dispatch; only MESSAGE_CREATE starts a turn`);
@@ -159,8 +312,6 @@ export async function handleMessage(deps: HandleMessageDeps, d: unknown, t?: str
   }
   const classified = classifyMessage(d, deps.botUserId, deps.filter ?? DEFAULT_MESSAGE_FILTER);
   if (!classified.ok) {
-    // An audio attachment with no mention is the voice-note case: it is the one
-    // legitimate reason for warn, and the one we used to lose in silence.
     const line = `dropped: ${classified.reason}${
       classified.attachments.length > 0 ? `, attachments: [${classified.attachments.join(", ")}]` : ""
     }`;
@@ -171,11 +322,9 @@ export async function handleMessage(deps: HandleMessageDeps, d: unknown, t?: str
   const msg = classified.msg;
 
   const channelId = channelIdOf(msg.chatId);
-  const stopTyping = (deps.startTicker ?? startTypingTicker)(deps.rest, channelId);
+  const stopTyping =
+    deps.typingEnabled === false ? (): void => {} : (deps.startTicker ?? startTypingTicker)(deps.rest, channelId);
   try {
-    // A voice note becomes text here and never crosses the seam as media: the
-    // worker takes a sentence, and stops being the component that fetches a
-    // caller-supplied url.
     const turnInput = await toTurnInput(deps, msg);
     if (!turnInput) return;
 
@@ -194,7 +343,6 @@ export async function handleMessage(deps: HandleMessageDeps, d: unknown, t?: str
   }
 }
 
-/** Transcribes when there is audio; null when the parent has already been told. */
 async function toTurnInput(deps: HandleMessageDeps, msg: InboundMessage): Promise<InboundMessage | null> {
   if (!msg.attachment) return msg;
   const transcript = deps.transcribe ? await deps.transcribe(msg.attachment) : null;
@@ -203,7 +351,7 @@ async function toTurnInput(deps: HandleMessageDeps, msg: InboundMessage): Promis
     return null;
   }
   deps.log.info(`transcribed a voice note (${transcript.length} chars)`);
-  return { chatId: msg.chatId, speaker: msg.speaker, text: `[voice note] ${transcript}` };
+  return { chatId: msg.chatId, speaker: msg.speaker, text: `${deps.voicePrefix ?? "[voice note] "}${transcript}` };
 }
 
 type SendBody = { chatId: string; body: string };
@@ -214,7 +362,6 @@ function isSendBody(value: unknown): value is SendBody {
   return typeof chatId === "string" && typeof body === "string";
 }
 
-// The seam speaks opaque "discord:<channelId>" chat ids; Discord REST needs the raw channel id.
 function channelIdOf(chatId: string): string {
   return chatId.startsWith(CHAT_ID_PREFIX) ? chatId.slice(CHAT_ID_PREFIX.length) : chatId;
 }
