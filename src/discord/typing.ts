@@ -1,13 +1,18 @@
-import { createLogger } from "../log";
+import { createLogger, type Logger } from "../log";
 import type { DiscordRest } from "./rest";
 
 const DEFAULT_INTERVAL_MS = 8000;
 
-const log = createLogger("discord");
+const defaultLog = createLogger("discord");
 
-export function startTypingTicker(rest: DiscordRest, channelId: string, intervalMs: number = DEFAULT_INTERVAL_MS): () => void {
+export function startTypingTicker(
+  rest: DiscordRest,
+  channelId: string,
+  intervalMs: number = DEFAULT_INTERVAL_MS,
+  logger: Logger = defaultLog,
+): () => void {
   const fire = (): void => {
-    rest.triggerTyping(channelId).catch((err: unknown) => log.warn(`typing failed for channel ${channelId}`, err));
+    rest.triggerTyping(channelId).catch((err: unknown) => logger.warn(`typing failed for channel ${channelId}`, err));
   };
 
   fire();

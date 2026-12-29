@@ -5,23 +5,23 @@
 // does the wire work (defer, PATCH @original, ephemeral flags).
 
 import { createPublicKey, verify as verifySig } from "node:crypto";
-import { createLogger } from "./log";
+import { createLogger, type Logger } from "./log";
 
 const log = createLogger("interactions");
 
 export type InteractionDeps = {
-  publicKey: string;            // hex, from DISCORD_PUBLIC_KEY
+  publicKey: string;
   applicationId: string;
-  /** Base URL (origin) of the consumer; interactions are forwarded to ${interactionsUrl}/discord/interactions. */
+  host?: string;
   consumerUrl: string;
-  /** Override for the interactions endpoint base; defaults to the origin of consumerUrl. */
   interactionsUrl?: string;
   consumerToken: string;
-  prefix: string;               // custom_id must start with "<prefix>:"
-  path?: string;                // interactions route path, default /interactions
+  prefix: string;
+  path?: string;
   defer: boolean;
   deferWindowMs: number;
   timeoutMs: number;
+  log?: Logger;
   fetchImpl?: typeof fetch;
 };
 
@@ -48,8 +48,7 @@ function interactionUrl(appId: string, token: string): string {
 
 async function forwardToConsumer(deps: InteractionDeps, interaction: unknown): Promise<unknown> {
   const fetchImpl = deps.fetchImpl ?? fetch;
-  // consumerUrl may be the full events URL (e.g. .../discord/events); the interactions
-  // endpoint lives at the consumer's origin, so strip any path before appending.
+  const logger = deps.log ?? log;
   const base = (deps.interactionsUrl ?? deps.consumerUrl).replace(/\/+$/, "");
   const url = `${new URL(base).origin}/discord/interactions`;
   const controller = new AbortController();
@@ -63,12 +62,12 @@ async function forwardToConsumer(deps: InteractionDeps, interaction: unknown): P
     });
     if (!res.ok) {
       const text = await res.text().catch(() => "");
-      log.warn(`consumer returned ${res.status}`, text.slice(0, 300));
+      logger.warn(`consumer returned ${res.status}`, text.slice(0, 300));
       return null;
     }
     return await res.json().catch(() => null);
   } catch (e) {
-    log.warn("consumer forward failed", e);
+    logger.warn("consumer forward failed", e);
     return null;
   } finally {
     clearTimeout(timer);
@@ -77,6 +76,7 @@ async function forwardToConsumer(deps: InteractionDeps, interaction: unknown): P
 
 async function followUp(deps: InteractionDeps, appId: string, token: string, body: unknown): Promise<void> {
   const fetchImpl = deps.fetchImpl ?? fetch;
+  const logger = deps.log ?? log;
   try {
     const res = await fetchImpl(interactionUrl(appId, token), {
       method: "PATCH",
@@ -85,14 +85,15 @@ async function followUp(deps: InteractionDeps, appId: string, token: string, bod
     });
     if (!res.ok) {
       const text = await res.text().catch(() => "");
-      log.warn(`follow-up failed: ${res.status}`, text.slice(0, 300));
+      logger.warn(`follow-up failed: ${res.status}`, text.slice(0, 300));
     }
   } catch (e) {
-    log.warn("follow-up error", e);
+    logger.warn("follow-up error", e);
   }
 }
 
 export async function handleInteraction(deps: InteractionDeps, request: Request): Promise<Response> {
+  const logger = deps.log ?? log;
   const sig = request.headers.get("x-signature-ed25519");
   const ts = request.headers.get("x-signature-timestamp");
   const raw = await request.arrayBuffer();
@@ -116,13 +117,13 @@ export async function handleInteraction(deps: InteractionDeps, request: Request)
 
   // PING
   if (interaction?.type === 1) {
-    log.debug("PING");
+    logger.debug("PING");
     return Response.json({ type: 1 });
   }
 
   const customId = interaction?.data?.custom_id;
   const name = interaction?.data?.name;
-  log.info(`interaction type=${interaction?.type} name=${name ?? "-"} custom_id=${customId ?? "-"}`);
+  logger.info(`interaction type=${interaction?.type} name=${name ?? "-"} custom_id=${customId ?? "-"}`);
 
   if (typeof customId === "string" && !customId.startsWith(`${deps.prefix}:`)) {
     return Response.json({ type: 4, data: { content: "Unknown command.", flags: 64 } });

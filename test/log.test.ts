@@ -14,8 +14,28 @@ function captureLines(): { lines: string[]; write: (line: string) => void } {
 describe("gateway env example", () => {
   test("documents every gateway variable", () => {
     const example = readFileSync(join(GATEWAY_ROOT, ".env.example"), "utf8");
-    for (const key of ["DISCORD_BOT_TOKEN", "WORKER_URL", "GATEWAY_TOKEN", "PORT=8090", "LOG_LEVEL"]) {
+    for (const key of ["HUCKLENANNY_DISCORD_BOT_TOKEN", "WATSON_GATEWAY_TOKEN", "CHASE_DISCORD_BOT_TOKEN", "INTERNAL_PORT=8090", "PUBLIC_PORT=8091", "LOG_LEVEL"]) {
       expect(example).toContain(key);
+    }
+  });
+});
+
+describe("prefixed secret redaction", () => {
+  test("redacts agent-prefixed bot tokens and gateway tokens", () => {
+    process.env.CHASE_DISCORD_BOT_TOKEN = "prefixed-bot-secret";
+    process.env.CHASE_GATEWAY_TOKEN = "prefixed-gw-secret";
+    try {
+      const { lines, write } = captureLines();
+      const log = createLogger("agent:chase", { level: "info", write });
+
+      log.warn("bot prefixed-bot-secret gateway prefixed-gw-secret");
+
+      expect(lines[0]).not.toContain("prefixed-bot-secret");
+      expect(lines[0]).not.toContain("prefixed-gw-secret");
+      expect(JSON.parse(lines[0]!).msg).toBe("bot [REDACTED] gateway [REDACTED]");
+    } finally {
+      delete process.env.CHASE_DISCORD_BOT_TOKEN;
+      delete process.env.CHASE_GATEWAY_TOKEN;
     }
   });
 });

@@ -1,29 +1,33 @@
 # Agent Gateway
 
-Reusable Discord edge sidecar. One instance per agent. Owns the WebSocket gateway, REST writes,
-typing, the `/interactions` endpoint, and slash-command registration. Agent-agnostic: no domain
-knowledge, configured entirely by `config/gateway.yaml`.
-
-Forked from `hucklenanny/gateway/`. The `nanny-compat` test is the migration proof.
+Multi-agent Discord transport gateway. One Bun process hosts every agent's Discord bot connection and routes each agent to its own worker stack over the shared `agents` Docker network.
 
 ## Run
 
+```sh
+GATEWAY_CONFIG=./config bun run src/index.ts
 ```
-GATEWAY_CONFIG=./config/gateway.yaml bun run src/index.ts
-```
 
-## Config
+`GATEWAY_CONFIG` points to a directory of per-agent YAML files. Each file has an immutable `id` and references secrets by env-var name. A single file path still works for local single-agent runs.
 
-See `config/gateway.yaml` (deal-finder) and `test/fixtures/nanny.yaml` (hucklenanny compat).
+## Ports
 
-Secrets are referenced by env var name, never stored in the file.
+- `INTERNAL_PORT` (default `8090`): internal API, health, and `/agents/<id>/*` worker routes. Not published.
+- `PUBLIC_PORT` (default `8091`): public interactions listener only, routed by `Host` + `interactions.path`.
+
+## Routes
+
+- `GET /health` — aggregate version, sha, and per-agent health.
+- `GET /agents/<id>/health` — that agent's socket/version/STT/worker status (agent bearer token).
+- `POST /agents/<id>/send`, `PATCH /agents/<id>/messages/:c/:m`, `POST /agents/<id>/react`, `/typing`, `/work`, `/done`.
+- Public listener: `POST https://<agent>.agent-gateway.jlai.ca/interactions` for agents with interactions enabled.
 
 ## Scripts
 
-- `bun test` — full suite (87 tests incl. nanny-compat, outbound, interactions)
+- `bun test` — full suite
 - `bun run typecheck` — `tsc --noEmit`
-- `bun run provision check|apply [--dry-run]|invite` — Discord app provisioning (see docs/plan.md §6)
+- `bun run provision check|apply [--dry-run]|invite [--agent <id>]` — Discord provisioning per agent
 
-## Status
+## Config
 
-Phase 1 (fork + config-driven wiring) done. Phases 2–5 per `docs/plan.md`.
+Deployed configs live in `proxmox-scripts/lxc-alpine-docker/stacks/agent-gateway/config/`. Test fixtures live in `test/fixtures/`. Secrets are referenced by env name, never stored in config.

@@ -77,7 +77,7 @@ describe("DiscordGateway against a mock Discord v10 gateway", () => {
 
     expect(d.token).toBe(TOKEN);
     expect(d.intents).toBe(INTENTS);
-    expect(d.properties).toEqual({ os: "linux", browser: "hucklenanny-gateway", device: "hucklenanny-gateway" });
+    expect(d.properties).toEqual({ os: "linux", browser: "agent-gateway", device: "agent-gateway" });
   });
 
   test("(a2) IDENTIFY carries presence when configured", async () => {

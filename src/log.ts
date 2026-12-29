@@ -14,7 +14,7 @@ export type Logger = {
 
 const LEVEL_RANK: Record<Level, number> = { debug: 0, info: 1, warn: 2, error: 3 };
 const REDACTED = "[REDACTED]";
-const SECRET_ENV_KEYS = ["DISCORD_BOT_TOKEN", "GATEWAY_TOKEN", "STT_API_KEY"] as const;
+const SECRET_ENV_SUFFIXES = ["DISCORD_BOT_TOKEN", "DISCORD_PUBLIC_KEY", "GATEWAY_TOKEN", "STT_API_KEY"] as const;
 
 function parseLevel(raw: string): Level {
   if (Object.hasOwn(LEVEL_RANK, raw)) return raw as Level;
@@ -22,10 +22,9 @@ function parseLevel(raw: string): Level {
 }
 
 function secretValues(): string[] {
-  return SECRET_ENV_KEYS.flatMap((key) => {
-    const value = process.env[key];
-    return value ? [value] : [];
-  });
+  return Object.entries(process.env)
+    .filter(([key, value]) => value && SECRET_ENV_SUFFIXES.some((suffix) => key === suffix || key.endsWith(`_${suffix}`)))
+    .map(([, value]) => value as string);
 }
 
 function redact(text: string): string {

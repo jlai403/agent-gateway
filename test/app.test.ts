@@ -97,7 +97,7 @@ describe("createApp", () => {
     // The version is how a deploy proves which image is serving: `ok:true` alone
     // is satisfied by a sidecar from last week. STT is reported here because the
     // worker's deploy gate no longer owns that config.
-    expect(await res.json()).toEqual({ ok: true, version: "v9.9.9", stt: true });
+    expect(await res.json()).toEqual({ ok: true, version: "v9.9.9", sha: null, stt: true });
   });
 
   test("GET /health falls back to dev when no version is baked in", async () => {
@@ -105,6 +105,7 @@ describe("createApp", () => {
     expect(await (await createApp({ rest, token: TOKEN }).request("/health")).json()).toEqual({
       ok: true,
       version: "dev",
+      sha: null,
       stt: false,
     });
   });

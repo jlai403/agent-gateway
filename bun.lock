@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "hucklenanny-gateway",
+      "name": "agent-gateway",
       "dependencies": {
         "hono": "^4",
         "yaml": "^2.9.1",
