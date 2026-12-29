@@ -20,7 +20,7 @@ GATEWAY_CONFIG=./config bun run src/index.ts
 - `GET /health` — aggregate version, sha, and per-agent health.
 - `GET /agents/<id>/health` — that agent's socket/version/STT/worker status (agent bearer token).
 - `POST /agents/<id>/send`, `PATCH /agents/<id>/messages/:c/:m`, `POST /agents/<id>/react`, `/typing`, `/work`, `/done`.
-- Public listener: `POST https://<agent>.agent-gateway.jlai.ca/interactions` for agents with interactions enabled.
+- Public listener: `POST https://agent-gateway.jlai.ca/<id>/interactions` for agents with interactions enabled.
 
 ## Scripts
 
