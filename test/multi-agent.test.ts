@@ -214,7 +214,7 @@ describe("createPublicInteractionsApp", () => {
     consumerUrl: "http://agent-chase:8080",
     consumerToken: "token",
     prefix: "chase",
-    path: "/interactions",
+    path: "/chase/interactions",
     defer: true,
     deferWindowMs: 1500,
     timeoutMs: 1000,
@@ -222,19 +222,19 @@ describe("createPublicInteractionsApp", () => {
 
   test("routes by host and path, rejecting unknown hosts", async () => {
     const app = createPublicInteractionsApp([
-      context("chase", "token", [], { interactions: interactions("chase.agent-gateway.jlai.ca") }),
+      context("chase", "token", [], { interactions: interactions("agent-gateway.jlai.ca") }),
     ]);
 
-    const unknown = await app.request("https://other.agent-gateway.jlai.ca/interactions", { method: "POST", body: "{}" });
+    const unknown = await app.request("https://other.jlai.ca/chase/interactions", { method: "POST", body: "{}" });
     expect(unknown.status).toBe(404);
 
-    const wrongPath = await app.request("https://chase.agent-gateway.jlai.ca/other", { method: "POST", body: "{}" });
+    const wrongPath = await app.request("https://agent-gateway.jlai.ca/interactions", { method: "POST", body: "{}" });
     expect(wrongPath.status).toBe(404);
 
-    const get = await app.request("https://chase.agent-gateway.jlai.ca/interactions");
+    const get = await app.request("https://agent-gateway.jlai.ca/chase/interactions");
     expect(get.status).toBe(405);
 
-    const routed = await app.request("https://chase.agent-gateway.jlai.ca/interactions", { method: "POST", body: "{}" });
+    const routed = await app.request("https://agent-gateway.jlai.ca/chase/interactions", { method: "POST", body: "{}" });
     expect(routed.status).toBe(401);
   });
 });
