@@ -211,13 +211,11 @@ describe("createPublicInteractionsApp", () => {
     publicKey: "00",
     applicationId: "123",
     host,
-    consumerUrl: "http://agent-chase:8080",
-    consumerToken: "token",
+    worker: { forwardInteraction: async () => null },
     prefix: "chase",
     path: "/chase/interactions",
     defer: true,
     deferWindowMs: 1500,
-    timeoutMs: 1000,
   });
 
   test("routes by host and path, rejecting unknown hosts", async () => {

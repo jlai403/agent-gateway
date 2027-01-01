@@ -6,6 +6,7 @@
 
 import { createPublicKey, verify as verifySig } from "node:crypto";
 import { createLogger, type Logger } from "./log";
+import type { WorkerClient } from "./worker-client";
 
 const log = createLogger("interactions");
 
@@ -13,14 +14,11 @@ export type InteractionDeps = {
   publicKey: string;
   applicationId: string;
   host?: string;
-  consumerUrl: string;
-  interactionsUrl?: string;
-  consumerToken: string;
+  worker: Pick<WorkerClient, "forwardInteraction">;
   prefix: string;
   path?: string;
   defer: boolean;
   deferWindowMs: number;
-  timeoutMs: number;
   log?: Logger;
   fetchImpl?: typeof fetch;
 };
@@ -44,34 +42,6 @@ function verifySignature(publicKeyHex: string, timestamp: string, body: Uint8Arr
 
 function interactionUrl(appId: string, token: string): string {
   return `${DISCORD_API}/webhooks/${appId}/${token}/messages/@original`;
-}
-
-async function forwardToConsumer(deps: InteractionDeps, interaction: unknown): Promise<unknown> {
-  const fetchImpl = deps.fetchImpl ?? fetch;
-  const logger = deps.log ?? log;
-  const base = (deps.interactionsUrl ?? deps.consumerUrl).replace(/\/+$/, "");
-  const url = `${new URL(base).origin}/discord/interactions`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), deps.timeoutMs);
-  try {
-    const res = await fetchImpl(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${deps.consumerToken}` },
-      body: JSON.stringify({ type: "INTERACTION", interaction }),
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      logger.warn(`consumer returned ${res.status}`, text.slice(0, 300));
-      return null;
-    }
-    return await res.json().catch(() => null);
-  } catch (e) {
-    logger.warn("consumer forward failed", e);
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 async function followUp(deps: InteractionDeps, appId: string, token: string, body: unknown): Promise<void> {
@@ -135,7 +105,7 @@ export async function handleInteraction(deps: InteractionDeps, request: Request)
   // Try a synchronous answer within the defer window so modals and component
   // updates can be returned verbatim (they cannot be deferred).
   if (!deps.defer) {
-    const result = await forwardToConsumer(deps, interaction);
+    const result = await deps.worker.forwardInteraction(interaction);
     if (result && typeof result === "object" && "type" in (result as object)) {
       return Response.json(result);
     }
@@ -148,7 +118,7 @@ export async function handleInteraction(deps: InteractionDeps, request: Request)
   // synchronous delivery, falls back to ACK + PATCH @original.
   const deferredType = interaction?.type === 3 ? 6 : 5;
   const syncDeadline = Math.max(0, Math.min(deps.deferWindowMs ?? 1500, 2500));
-  const forwardPromise = forwardToConsumer(deps, interaction);
+  const forwardPromise = deps.worker.forwardInteraction(interaction);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeoutPromise = new Promise<null>((resolve) => {
     timer = setTimeout(() => resolve(null), syncDeadline);

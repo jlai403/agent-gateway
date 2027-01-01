@@ -66,7 +66,7 @@ message:
   audio:
     mode: off
 inbound:
-  url: http://127.0.0.1:${consumerPort}/discord/events
+  url: http://127.0.0.1:${consumerPort}
   authEnv: GATEWAY_TOKEN
   payload: event
   timeoutMs: 5000
