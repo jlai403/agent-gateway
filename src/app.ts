@@ -4,7 +4,7 @@ import type { DiscordRest } from "./discord/rest";
 import { classifyMessage, type InboundMessage, type MessageFilter, DEFAULT_MESSAGE_FILTER } from "./discord/messages";
 import { startTypingTicker } from "./discord/typing";
 import { TypingScopes } from "./discord/typing-scopes";
-import { handleInteraction, type InteractionDeps } from "./interactions";
+import type { DiscordInteractions } from "./discord/interactions";
 import type { Logger } from "./log";
 import type { Transcriber } from "./stt";
 import type { WorkerClient } from "./worker-client";
@@ -17,7 +17,7 @@ export type AppDeps = {
   version?: string;
   sttConfigured?: boolean;
   typingScopes?: TypingScopes;
-  interactions?: InteractionDeps;
+  interactions?: DiscordInteractions;
 };
 
 export type AgentHealth = {
@@ -33,7 +33,7 @@ export type MultiAgentContext = {
   token: string;
   rest: DiscordRest;
   typingScopes?: TypingScopes;
-  interactions?: InteractionDeps;
+  interactions?: DiscordInteractions;
   health: () => AgentHealth;
 };
 
@@ -41,7 +41,7 @@ export type MultiAppOptions = {
   version?: string;
 };
 
-type RouteContext = Pick<MultiAgentContext, "token" | "rest" | "typingScopes" | "interactions">;
+type RouteContext = Pick<MultiAgentContext, "token" | "rest" | "typingScopes">;
 
 type RouteOptions = {
   basePath?: string;
@@ -165,12 +165,11 @@ export function createApp(deps: AppDeps): Hono {
     token: deps.token,
     rest: deps.rest,
     typingScopes: deps.typingScopes,
-    interactions: deps.interactions,
   });
 
   if (deps.interactions) {
-    app.post(deps.interactions.path ?? "/interactions", async (c) => {
-      const res = await handleInteraction(deps.interactions!, c.req.raw);
+    app.post(deps.interactions.route.path, async (c) => {
+      const res = await deps.interactions!.handle(c.req.raw);
       return res;
     });
   }
@@ -212,14 +211,13 @@ export function createPublicInteractionsApp(contexts: MultiAgentContext[]): Hono
     const url = new URL(c.req.url);
     const host = (c.req.header("host") ?? url.host).split(":")[0].toLowerCase();
     const path = url.pathname;
-    const ctx = contexts.find(
-      (candidate) =>
-        candidate.interactions?.host?.toLowerCase() === host &&
-        (candidate.interactions.path ?? "/interactions") === path,
-    );
+    const ctx = contexts.find((candidate) => {
+      const route = candidate.interactions?.route;
+      return route !== undefined && route.host?.toLowerCase() === host && route.path === path;
+    });
     if (!ctx?.interactions) return c.json({ error: "not found" }, 404);
     if (c.req.method !== "POST") return c.json({ error: "method not allowed" }, 405);
-    return handleInteraction(ctx.interactions, c.req.raw);
+    return ctx.interactions.handle(c.req.raw);
   });
 
   return app;
