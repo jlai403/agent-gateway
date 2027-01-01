@@ -3,6 +3,7 @@ export type Level = "debug" | "info" | "warn" | "error";
 export type LoggerOptions = {
   level?: string;
   write?: (line: string) => void;
+  sink?: (line: string) => void;
 };
 
 export type Logger = {
@@ -52,7 +53,7 @@ export function createLogger(scope: string, opts: LoggerOptions = {}): Logger {
     opts.write ??
     ((line: string) => {
       console.log(line);
-      sink?.(line);
+      (opts.sink ?? sink)?.(line);
     });
 
   function emit(level: Level, msg: string, err?: unknown): void {
