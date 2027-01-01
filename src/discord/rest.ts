@@ -6,6 +6,12 @@ export type DiscordRestOptions = {
   fetchImpl?: typeof fetch;
 };
 
+export type DiscordCommand = {
+  name: string;
+  description: string;
+  options?: unknown[];
+};
+
 export class DiscordRest {
   private readonly token: string;
   private readonly apiBase: string;
@@ -47,9 +53,19 @@ export class DiscordRest {
     return (await res.json()) as { id: string; username: string };
   }
 
-  // Central rate-limit handling: respect 429 + retry_after, and sleep on a 0
-  // remaining bucket using X-RateLimit-Reset-After before firing.
-  private async request(method: string, path: string, body?: unknown): Promise<Response> {
+  async followUpInteraction(applicationId: string, interactionToken: string, body: unknown): Promise<void> {
+    await this.request("PATCH", `/webhooks/${applicationId}/${interactionToken}/messages/@original`, body, { auth: false });
+  }
+
+  async putApplicationCommands(applicationId: string, commands: readonly DiscordCommand[]): Promise<void> {
+    const body = commands.map((c) => ({ name: c.name, description: c.description, options: c.options ?? [], type: 1 }));
+    await this.request("PUT", `/applications/${applicationId}/commands`, body);
+  }
+
+  private async request(method: string, path: string, body?: unknown, opts: { auth?: boolean } = {}): Promise<Response> {
+    const headers: Record<string, string> = {};
+    if (opts.auth !== false) headers.Authorization = `Bot ${this.token}`;
+    if (body !== undefined) headers["Content-Type"] = "application/json";
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const resetAfter = this.rateLimitResetAfter.get(pathKey(method, path));
       if (resetAfter && resetAfter > Date.now()) {
@@ -57,10 +73,7 @@ export class DiscordRest {
       }
       const res = await this.fetchImpl(`${this.apiBase}${path}`, {
         method,
-        headers: {
-          Authorization: `Bot ${this.token}`,
-          ...(body === undefined ? {} : { "Content-Type": "application/json" }),
-        },
+        headers,
         body: body === undefined ? undefined : JSON.stringify(body),
       });
       const bucketKey = pathKey(method, path);

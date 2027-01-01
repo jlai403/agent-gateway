@@ -9,6 +9,7 @@ import { WorkerClient } from "../src/worker-client";
 
 const TOKEN = "sekrit";
 const silentWorker: Pick<WorkerClient, "forwardInteraction"> = { forwardInteraction: async () => null };
+const silentRest: Pick<DiscordRest, "followUpInteraction"> = { followUpInteraction: async () => {} };
 
 function restStub(): DiscordRest {
   return { sendMessage: async () => ({ id: "m1" }), editMessage: async () => {}, addReaction: async () => {}, triggerTyping: async () => {}, getMe: async () => ({ id: "x", username: "b" }) } as unknown as DiscordRest;
@@ -29,6 +30,7 @@ function makeInteractions(
       publicKey: hex,
       applicationId: "app1",
       worker: silentWorker,
+      rest: silentRest,
       prefix: "deal",
       defer: true,
       deferWindowMs: 50,
@@ -107,7 +109,7 @@ describe("interactions", () => {
     const body = JSON.stringify({ type: 3, data: { custom_id: "deal:prefs:kw" }, token: "tok123" });
     const { sig, ts } = signBody(privateKey, body);
     const fetchImpl = (async () => new Response(JSON.stringify({ type: 9, data: { custom_id: "deal:prefs:kw", title: "Kw", components: [] } }), { status: 200 })) as unknown as typeof fetch;
-    const deps = makeInteractions(hex, { deferWindowMs: 200, worker: workerFor(fetchImpl), fetchImpl });
+    const deps = makeInteractions(hex, { deferWindowMs: 200, worker: workerFor(fetchImpl) });
     const app = createApp({ rest: restStub(), token: TOKEN, interactions: deps });
     const res = await app.fetch(new Request("http://x/interactions", {
       method: "POST",
@@ -124,7 +126,7 @@ describe("interactions", () => {
     const body = JSON.stringify({ type: 3, data: { custom_id: "deal:prefs:kw" }, token: "tok123" });
     const { sig, ts } = signBody(privateKey, body);
     const fetchImpl = (async () => { await Bun.sleep(200); return new Response(JSON.stringify({ type: 9, data: { custom_id: "deal:prefs:kw", title: "Kw", components: [] } }), { status: 200 }); }) as unknown as typeof fetch;
-    const deps = makeInteractions(hex, { deferWindowMs: 50, worker: workerFor(fetchImpl), fetchImpl });
+    const deps = makeInteractions(hex, { deferWindowMs: 50, worker: workerFor(fetchImpl) });
     const app = createApp({ rest: restStub(), token: TOKEN, interactions: deps });
     const res = await app.fetch(new Request("http://x/interactions", {
       method: "POST",
@@ -156,6 +158,34 @@ describe("interactions", () => {
     } finally {
       setLogSink(null);
     }
+  });
+
+  test("deferred result is patched through DiscordRest", async () => {
+    const { hex, privateKey } = makeKeys();
+    const body = JSON.stringify({ type: 2, data: { custom_id: "deal:prefs" }, token: "interaction-token" });
+    const { sig, ts } = signBody(privateKey, body);
+    const followUps: unknown[] = [];
+    const worker = {
+      forwardInteraction: async () => ({ type: 4, data: { content: "done" } }),
+    };
+    const rest = {
+      followUpInteraction: async (appId: string, token: string, payload: unknown) => {
+        followUps.push({ appId, token, payload });
+      },
+    };
+    const deps = makeInteractions(hex, { worker, rest });
+    const app = createApp({ rest: restStub(), token: TOKEN, interactions: deps });
+    const res = await app.fetch(new Request("http://x/interactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Signature-Ed25519": sig, "X-Signature-Timestamp": ts },
+      body,
+    }));
+
+    expect((await res.json()).type).toBe(5);
+    await Bun.sleep(10);
+    expect(followUps).toEqual([
+      { appId: "app1", token: "interaction-token", payload: { type: 4, data: { content: "done" } } },
+    ]);
   });
 
   test("unknown prefix → 400", async () => {

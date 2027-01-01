@@ -81,9 +81,7 @@ typing:
   enabled: false
   intervalMs: 8000
 logging:
-  format: json
   level: info
-  shipUrl: null
 `);
 
     const appPort = freePort();

@@ -1,6 +1,5 @@
 import { handleMessage, type AgentHealth, type MultiAgentContext } from "./app";
-import { syncCommands } from "./commands";
-import { intentsFrom, secret, type AgentConfig, type GatewayConfig } from "./config";
+import { intentsFrom, resolveEnv, type AgentConfig, type GatewayConfig } from "./config";
 import { DiscordGateway, type ReadyUser } from "./discord/gateway";
 import type { MessageFilter } from "./discord/messages";
 import { DiscordRest } from "./discord/rest";
@@ -55,12 +54,12 @@ function buildFilter(config: GatewayConfig): MessageFilter {
 function buildTranscriber(config: GatewayConfig, logger: Logger): Transcriber | null {
   if (config.message.audio.mode !== "transcribe" || !config.message.audio.endpointEnv) return null;
   return createTranscriber(
-    { endpoint: secret(config, config.message.audio.endpointEnv), apiKey: process.env.STT_API_KEY },
+    { endpoint: resolveEnv(config.message.audio.endpointEnv), apiKey: process.env.STT_API_KEY },
     { log: logger },
   );
 }
 
-function buildInteractions(config: GatewayConfig, worker: WorkerClient, logger: Logger): DiscordInteractions | undefined {
+function buildInteractions(config: GatewayConfig, rest: DiscordRest, worker: WorkerClient, logger: Logger): DiscordInteractions | undefined {
   if (!config.interactions.enabled || !config.discord.publicKeyEnv || !config.discord.applicationIdEnv) return undefined;
   return {
     route: {
@@ -68,9 +67,10 @@ function buildInteractions(config: GatewayConfig, worker: WorkerClient, logger: 
       path: config.interactions.path,
     },
     handle: createDiscordInteractionHandler({
-      publicKey: secret(config, config.discord.publicKeyEnv),
-      applicationId: secret(config, config.discord.applicationIdEnv),
+      publicKey: resolveEnv(config.discord.publicKeyEnv),
+      applicationId: resolveEnv(config.discord.applicationIdEnv),
       worker,
+      rest,
       prefix: config.interactions.prefix,
       defer: config.interactions.defer,
       deferWindowMs: config.interactions.deferWindowMs,
@@ -81,10 +81,13 @@ function buildInteractions(config: GatewayConfig, worker: WorkerClient, logger: 
 
 export function createAgentRuntime(config: AgentConfig): AgentRuntime {
   const id = config.id;
-  const botToken = secret(config, config.discord.tokenEnv);
-  const token = secret(config, config.inbound.authEnv);
+  const botToken = resolveEnv(config.discord.tokenEnv);
+  const token = resolveEnv(config.inbound.authEnv);
   let sink: ((line: string) => void) | undefined;
-  const logOptions = () => (config.logging.shipUrl ? { sink: (line: string) => sink?.(line) } : {});
+  const logOptions = () => ({
+    ...(config.logging.level ? { level: config.logging.level } : {}),
+    ...(config.logging.ship ? { sink: (line: string) => sink?.(line) } : {}),
+  });
   const logger = createLogger(`agent:${id}`, logOptions());
   const rest = new DiscordRest({ token: botToken, apiBase: process.env.DISCORD_API_BASE || undefined });
   const worker = new WorkerClient({
@@ -94,7 +97,7 @@ export function createAgentRuntime(config: AgentConfig): AgentRuntime {
     retry: config.inbound.retry,
     log: logger,
   });
-  if (config.logging.shipUrl) {
+  if (config.logging.ship) {
     const shipper = createLogShipper({
       send: (lines) => worker.shipLogs(lines),
       onError: (message) => console.error(JSON.stringify({ t: new Date().toISOString(), level: "warn", scope: "logShip", msg: message })),
@@ -104,7 +107,7 @@ export function createAgentRuntime(config: AgentConfig): AgentRuntime {
   const transcribe = buildTranscriber(config, createLogger(`agent:${id}:stt`, logOptions()));
   const filter = buildFilter(config);
   const typingScopes = new TypingScopes(rest, config.typing.intervalMs, logger);
-  const interactions = buildInteractions(config, worker, createLogger(`agent:${id}:interactions`, logOptions()));
+  const interactions = buildInteractions(config, rest, worker, createLogger(`agent:${id}:interactions`, logOptions()));
   let runtime!: AgentRuntime;
   runtime = {
     config,
@@ -138,10 +141,7 @@ export async function startAgent(runtime: AgentRuntime): Promise<void> {
 
   if (config.interactions.enabled && config.discord.applicationIdEnv) {
     try {
-      await syncCommands(
-        { applicationId: secret(config, config.discord.applicationIdEnv), token: runtime.botToken },
-        config.commands,
-      );
+      await runtime.rest.putApplicationCommands(resolveEnv(config.discord.applicationIdEnv), config.commands);
       runtime.log.info(`commands synced: ${config.commands.length}`);
     } catch (err) {
       runtime.log.warn("command sync failed", err);

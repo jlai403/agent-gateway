@@ -51,9 +51,7 @@ typing:
   enabled: true
   intervalMs: 8000
 logging:
-  format: json
   level: info
-  shipUrl: null
 `;
 }
 
@@ -213,6 +211,7 @@ describe("createPublicInteractionsApp", () => {
       publicKey: "00",
       applicationId: "123",
       worker: { forwardInteraction: async () => null },
+      rest: { followUpInteraction: async () => {} },
       prefix: "chase",
       defer: true,
       deferWindowMs: 1500,

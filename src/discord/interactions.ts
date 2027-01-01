@@ -1,6 +1,7 @@
 import { createPublicKey, verify as verifySig } from "node:crypto";
 import { createLogger, type Logger } from "../log";
 import type { WorkerClient } from "../worker-client";
+import type { DiscordRest } from "./rest";
 
 const log = createLogger("discord:interactions");
 
@@ -13,11 +14,11 @@ export type DiscordInteractionHandlerDeps = {
   publicKey: string;
   applicationId: string;
   worker: Pick<WorkerClient, "forwardInteraction">;
+  rest: Pick<DiscordRest, "followUpInteraction">;
   prefix: string;
   defer: boolean;
   deferWindowMs: number;
   log?: Logger;
-  fetchImpl?: typeof fetch;
 };
 
 export type DiscordInteractionHandler = (request: Request) => Promise<Response>;
@@ -27,7 +28,6 @@ export type DiscordInteractions = {
   handle: DiscordInteractionHandler;
 };
 
-const DISCORD_API = "https://discord.com/api/v10";
 const MAX_AGE_SECONDS = 300;
 
 function verifySignature(publicKeyHex: string, timestamp: string, body: Uint8Array, signatureHex: string): boolean {
@@ -41,28 +41,6 @@ function verifySignature(publicKeyHex: string, timestamp: string, body: Uint8Arr
     return verifySig(null, Buffer.from(data), key, Buffer.from(signatureHex, "hex"));
   } catch {
     return false;
-  }
-}
-
-function interactionUrl(appId: string, token: string): string {
-  return `${DISCORD_API}/webhooks/${appId}/${token}/messages/@original`;
-}
-
-async function followUp(deps: DiscordInteractionHandlerDeps, appId: string, token: string, body: unknown): Promise<void> {
-  const fetchImpl = deps.fetchImpl ?? fetch;
-  const logger = deps.log ?? log;
-  try {
-    const res = await fetchImpl(interactionUrl(appId, token), {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body ?? {}),
-    });
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      logger.warn(`follow-up failed: ${res.status}`, text.slice(0, 300));
-    }
-  } catch (e) {
-    logger.warn("follow-up error", e);
   }
 }
 
@@ -131,7 +109,11 @@ export function createDiscordInteractionHandler(deps: DiscordInteractionHandlerD
     void (async () => {
       const r = result ?? (await forwardPromise);
       if (r && typeof r === "object") {
-        await followUp(deps, appId, token, r);
+        try {
+          await deps.rest.followUpInteraction(appId, token, r);
+        } catch (e) {
+          logger.warn("follow-up error", e);
+        }
       }
     })();
 
