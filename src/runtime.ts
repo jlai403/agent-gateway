@@ -5,7 +5,7 @@ import { DiscordGateway, type ReadyUser } from "./discord/gateway";
 import type { MessageFilter } from "./discord/messages";
 import { DiscordRest } from "./discord/rest";
 import { TypingScopes } from "./discord/typing-scopes";
-import type { InteractionDeps } from "./interactions";
+import { createDiscordInteractionHandler, type DiscordInteractions } from "./discord/interactions";
 import { createLogger, type Logger } from "./log";
 import { createLogShipper } from "./logShip";
 import { createTranscriber, type Transcriber } from "./stt";
@@ -60,18 +60,22 @@ function buildTranscriber(config: GatewayConfig, logger: Logger): Transcriber | 
   );
 }
 
-function buildInteractions(config: GatewayConfig, worker: WorkerClient, logger: Logger): InteractionDeps | undefined {
+function buildInteractions(config: GatewayConfig, worker: WorkerClient, logger: Logger): DiscordInteractions | undefined {
   if (!config.interactions.enabled || !config.discord.publicKeyEnv || !config.discord.applicationIdEnv) return undefined;
   return {
-    publicKey: secret(config, config.discord.publicKeyEnv),
-    applicationId: secret(config, config.discord.applicationIdEnv),
-    host: config.interactions.host,
-    worker,
-    prefix: config.interactions.prefix,
-    path: config.interactions.path,
-    defer: config.interactions.defer,
-    deferWindowMs: config.interactions.deferWindowMs,
-    log: logger,
+    route: {
+      host: config.interactions.host,
+      path: config.interactions.path,
+    },
+    handle: createDiscordInteractionHandler({
+      publicKey: secret(config, config.discord.publicKeyEnv),
+      applicationId: secret(config, config.discord.applicationIdEnv),
+      worker,
+      prefix: config.interactions.prefix,
+      defer: config.interactions.defer,
+      deferWindowMs: config.interactions.deferWindowMs,
+      log: logger,
+    }),
   };
 }
 

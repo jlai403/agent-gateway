@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { createMultiAgentApp, createPublicInteractionsApp, handleMessage, type MultiAgentContext } from "../src/app";
 import { loadAgentConfigs } from "../src/config";
 import type { DiscordRest } from "../src/discord/rest";
-import type { InteractionDeps } from "../src/interactions";
+import { createDiscordInteractionHandler, type DiscordInteractions } from "../src/discord/interactions";
 import { createLogger } from "../src/log";
 import type { WorkerClient } from "../src/worker-client";
 
@@ -207,15 +207,16 @@ describe("createMultiAgentApp", () => {
 });
 
 describe("createPublicInteractionsApp", () => {
-  const interactions = (host: string): InteractionDeps => ({
-    publicKey: "00",
-    applicationId: "123",
-    host,
-    worker: { forwardInteraction: async () => null },
-    prefix: "chase",
-    path: "/chase/interactions",
-    defer: true,
-    deferWindowMs: 1500,
+  const interactions = (host: string): DiscordInteractions => ({
+    route: { host, path: "/chase/interactions" },
+    handle: createDiscordInteractionHandler({
+      publicKey: "00",
+      applicationId: "123",
+      worker: { forwardInteraction: async () => null },
+      prefix: "chase",
+      defer: true,
+      deferWindowMs: 1500,
+    }),
   });
 
   test("routes by host and path, rejecting unknown hosts", async () => {
