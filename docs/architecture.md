@@ -45,7 +45,7 @@ Discord is the only implemented surface today; the dashed box marks future trans
 
 | Component | Listener | Host published | Network | Callers |
 |---|---|---|---|---|
-| `agent-gateway` | `INTERNAL_PORT` (8090) | no | `agents` | workers (seam), container healthcheck |
+| `agent-gateway` | `INTERNAL_PORT` (8090) | no | `agents` | workers (seam), admin API/import/provisioning, container healthcheck |
 | `agent-gateway` | `PUBLIC_PORT` (8091) | yes | `agents` | Cloudflare tunnel -> Discord interactions |
 | `whisper` | 9000 | no | `agents` | `agent-gateway` STT |
 | `agent-chase` | 8080 | no | stack default, `agents` | gateway seam; dashboard |
@@ -55,7 +55,7 @@ Discord is the only implemented surface today; the dashed box marks future trans
 | `hucklenanny-mcp` | 8085 | no | stack default | `hucklenanny` |
 | `medical-mcp` | 8086 | no | stack default | `hucklenanny` |
 
-The internal listener is never published. The public listener serves signed Discord interactions only; every other host or path returns 404.
+The internal listener is never published. It also serves `/admin/*`, which is unauthenticated until Pocket ID auth lands and logs a loud startup warning. `GET /admin/openapi.json` publishes the admin contract. The public listener serves signed Discord interactions only; every other host or path returns 404.
 
 ## Runtime design
 
@@ -71,12 +71,15 @@ flowchart LR
   Worker --> Owned
 ```
 
-### Boot and isolation
+### Boot, store, and isolation
 
-- `GATEWAY_CONFIG` normally points to a directory of per-agent YAML files. Every `*.yaml` / `*.yml` file is loaded, parsed strictly with Zod, and must carry an immutable lowercase DNS-safe `id`. A single file path still works for local single-agent runs.
-- Boot fails before serving on invalid config, missing referenced env vars, duplicate agent IDs, duplicate Discord bot tokens, or interactions enabled without `applicationIdEnv` / `publicKeyEnv`. In directory mode, interactions also require `interactions.host`.
-- Directory mode starts two Hono listeners: internal on `INTERNAL_PORT` (default 8090, with `PORT` as a fallback) and public on `PUBLIC_PORT` (default 8091). Single-file mode serves one app on `PORT` (default 8090) and authenticates app routes with `GATEWAY_TOKEN`; it is intended for local single-agent runs.
-- Each agent starts independently from its `AgentRuntime`: wait for `GET /users/@me`, sync commands when interactions are enabled, then open its Discord socket. One agent's startup error is logged without stopping the others.
+- Agent configs live in SQLite (`GATEWAY_DB`, default `/app/data/gateway.db`, parent directory created on boot, WAL mode). The `agents` table stores `id`, the Zod-validated `config` JSON, `created_at`, and `updated_at`; ids are immutable. Drizzle-generated migrations in `src/db/migrations/` apply on boot, and boot fails if the database has a newer applied migration than the build.
+- The gateway always boots the multi-agent SQLite path and starts two Hono listeners: internal on `INTERNAL_PORT` (default 8090, with `PORT` as a fallback) and public on `PUBLIC_PORT` (default 8091). Single-file `GATEWAY_CONFIG` mode is removed; `GATEWAY_CONFIG` is only an import path fallback.
+- Boot fails before serving on invalid stored config, missing referenced env vars, duplicate Discord bot tokens, interactions host/path collisions, interactions enabled without `applicationIdEnv` / `publicKeyEnv` / `host`, or a newer database version.
+- `AgentRegistry` is the sole owner of runtime start/stop/swap, keyed by id. `/health`, per-agent worker routes, and public interactions routing resolve the live registry per request.
+- `PUT /admin/agents/:id` validates and persists synchronously, disables and stops the old runtime (socket close awaited, typing tickers stopped), then starts the new runtime asynchronously. Old in-flight turns drain; no new dispatches go to a replaced or removed runtime. `startAgent` is cancellable so a removed or replaced agent mid-start cannot open a stale socket.
+- `DELETE /admin/agents/:id` stops the socket and tickers, removes routes/interactions, and deletes the row. `POST /admin/import` validates the whole batch against existing rows and conflicts, persists all rows in one transaction, then applies through the registry.
+- Each agent starts independently from its `AgentRuntime`: wait for `GET /users/@me`, sync commands when interactions are enabled, then open its Discord socket. Health reports `connecting`, `backoff`, or `ready`; runtime failures after an accepted write never roll it back, and one agent's startup error is logged without stopping the others.
 - A bot token is tied to one agent and one WebSocket. Two agents cannot share a token.
 
 ### Discord connection
@@ -115,7 +118,7 @@ If transcription fails or STT is not configured while an audio attachment is pre
 
 `events.channels` and `interactions.url` are accepted by the config schema but are not applied by the current runtime.
 
-Config changes take effect on restart in this version.
+Config changes take effect live through the admin API: writes are rejected with no database change and the old runtime intact on schema-invalid config, missing referenced env var, duplicate bot token, or colliding `interactions.host` + path. Persisted agents are restored on restart.
 
 ## Worker seam
 
@@ -183,20 +186,22 @@ Verification uses the raw request bytes, not re-serialized JSON.
 
 ## Registration, provisioning, and deploy
 
-Registration is the config file plus referenced secrets in the gateway stack environment. Discord provisioning is separate and runs through `bun run provision`:
+Registration is adding, updating, or deleting an agent route through the admin API (`GET /admin/agents`, `GET /admin/agents/:id`, `PUT /admin/agents/:id`, `DELETE /admin/agents/:id`, `POST /admin/import`), persisted in SQLite. There is no `PATCH`; the OpenAPI contract is published at `GET /admin/openapi.json`. Config files are only an import source: `bun run import <path>` reads YAML or JSON files and POSTs the batch to the admin API from inside the gateway container, so no external process writes SQLite. Secrets stay in the gateway stack environment and are referenced by env name.
 
-- `check` — validates the bot token, reads the application and remote commands, and exits non-zero on command drift.
+Discord provisioning is separate and runs through `bun run provision`:
+
+- `check` — reads agents from `GET /admin/agents` (`GATEWAY_ADMIN_URL`, default `http://127.0.0.1:8090`), validates the bot token, reads the application and remote commands, and exits non-zero on command drift.
 - `apply [--dry-run]` — sets the interactions endpoint URL when interactions are enabled and upserts the configured command set.
 - `invite` — prints the OAuth2 invite URL using the configured application id.
 
-The gateway also syncs configured commands at agent startup when interactions are enabled; failures are logged as warnings. Config lives in `proxmox-scripts` under `lxc-alpine-docker/stacks/agent-gateway/config/`, with one YAML file per agent and secrets referenced by env name.
+The gateway also syncs configured commands at agent startup when interactions are enabled; failures are logged as warnings. Config templates live in `proxmox-scripts` under `lxc-alpine-docker/stacks/agent-gateway/config/` and are imported once into the mounted data directory (`/app/data`). Database backup is `sqlite3 .backup` or stop-and-copy.
 
 ## Operational invariants
 
 - The gateway is agent-agnostic: no agent names or domain logic live in gateway code; behavior comes from per-agent config.
 - One Discord application/bot per agent, one socket per token, immutable agent IDs.
-- The internal listener is never published; the public listener answers interactions only.
-- Secrets are referenced by env name, never stored in config or logs. The logger redacts values whose env names end in `DISCORD_BOT_TOKEN`, `DISCORD_PUBLIC_KEY`, `GATEWAY_TOKEN`, or `STT_API_KEY`.
-- The gateway holds no persistent state. A restart re-identifies every bot; there is no unbounded message buffer or replay queue.
-- Per-agent runtime failures are isolated. Invalid config fails the whole boot; socket and worker failures stay within their agent.
+- The internal listener is never published; `/admin/*` is internal-only and unauthenticated until Pocket ID auth lands. The public listener answers interactions only.
+- Secrets are referenced by env name, never stored in config, database, or logs. The logger redacts values whose env names end in `DISCORD_BOT_TOKEN`, `DISCORD_PUBLIC_KEY`, `GATEWAY_TOKEN`, or `STT_API_KEY`.
+- The gateway persists agent configs in SQLite, not messages. A restart restores agents from the database and re-identifies every bot; there is no unbounded message buffer or replay queue.
+- Per-agent runtime failures are isolated. Invalid stored config or a newer database fails boot; socket and worker failures stay within their agent and show in health.
 - Logs go to stdout as one JSON object per line with the agent in the logger scope. Worker log shipping is best-effort, so stdout remains the floor.

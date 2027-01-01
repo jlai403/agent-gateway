@@ -3,6 +3,8 @@ import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 
+import { ConflictError, ValidationError } from "./errors";
+
 export const INTENT_BITS: Readonly<Record<string, number>> = Object.freeze({
   GUILDS: 1 << 0,
   GUILD_MEMBERS: 1 << 1,
@@ -125,38 +127,115 @@ const ConfigSchema = z
 export type GatewayConfig = z.infer<typeof ConfigSchema>;
 export type AgentConfig = GatewayConfig & { id: string };
 
+export type ParseAgentConfigOptions = {
+  expectedId?: string;
+  defaultId?: string;
+  source?: string;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function configError(options: ParseAgentConfigOptions, message: string): ValidationError {
+  return new ValidationError(`invalid config${options.source ? ` ${options.source}` : ""}: ${message}`);
+}
+
 export function resolveEnv(name: string): string {
   const v = process.env[name];
   if (!v) throw new Error(`config references env "${name}" but it is not set`);
   return v;
 }
 
-function parseConfigFile(path: string): GatewayConfig {
-  let raw: unknown;
-  try {
-    raw = parseYaml(readFileSync(path, "utf8"));
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new Error(`failed to read config ${path}: ${msg}`);
+export function parseAgentConfig(raw: unknown, options: ParseAgentConfigOptions = {}): AgentConfig {
+  let input = raw;
+  if (options.expectedId !== undefined) {
+    if (!isRecord(raw)) throw configError(options, "expected a JSON object");
+    const bodyId = raw.id;
+    if (bodyId !== undefined && bodyId !== options.expectedId) {
+      throw configError(options, `id is immutable: body id "${String(bodyId)}" does not match path id "${options.expectedId}"`);
+    }
+    input = { ...raw, id: options.expectedId };
+  } else if (options.defaultId !== undefined && isRecord(raw) && raw.id === undefined) {
+    input = { ...raw, id: options.defaultId };
   }
-  const parsed = ConfigSchema.safeParse(raw);
+
+  const parsed = ConfigSchema.safeParse(input);
   if (!parsed.success) {
     const issues = parsed.error.issues.map((i) => `  ${i.path.join(".") || "<root>"}: ${i.message}`).join("\n");
-    throw new Error(`invalid config ${path}:\n${issues}`);
+    throw new ValidationError(`invalid config${options.source ? ` ${options.source}` : ""}:\n${issues}`);
   }
   const cfg = parsed.data;
+  if (!cfg.id) throw configError(options, "id is required");
   if (cfg.interactions.enabled) {
-    if (!cfg.discord.applicationIdEnv) throw new Error(`invalid config ${path}: interactions.enabled requires discord.applicationIdEnv`);
-    if (!cfg.discord.publicKeyEnv) throw new Error(`invalid config ${path}: interactions.enabled requires discord.publicKeyEnv`);
+    if (!cfg.discord.applicationIdEnv) throw configError(options, "interactions.enabled requires discord.applicationIdEnv");
+    if (!cfg.discord.publicKeyEnv) throw configError(options, "interactions.enabled requires discord.publicKeyEnv");
+    if (!cfg.interactions.host) throw configError(options, "interactions.enabled requires interactions.host");
   }
-  resolveEnv(cfg.discord.tokenEnv);
-  if (cfg.interactions.enabled) {
-    if (cfg.discord.applicationIdEnv) resolveEnv(cfg.discord.applicationIdEnv);
-    if (cfg.discord.publicKeyEnv) resolveEnv(cfg.discord.publicKeyEnv);
+
+  try {
+    resolveEnv(cfg.discord.tokenEnv);
+    resolveEnv(cfg.inbound.authEnv);
+    if (cfg.interactions.enabled) {
+      if (cfg.discord.applicationIdEnv) resolveEnv(cfg.discord.applicationIdEnv);
+      if (cfg.discord.publicKeyEnv) resolveEnv(cfg.discord.publicKeyEnv);
+    }
+    if (cfg.message.audio.mode === "transcribe" && cfg.message.audio.endpointEnv) resolveEnv(cfg.message.audio.endpointEnv);
+  } catch (err) {
+    throw configError(options, err instanceof Error ? err.message : String(err));
   }
-  resolveEnv(cfg.inbound.authEnv);
-  if (cfg.message.audio.mode === "transcribe" && cfg.message.audio.endpointEnv) resolveEnv(cfg.message.audio.endpointEnv);
-  return cfg;
+
+  return { ...cfg, id: cfg.id };
+}
+
+export function assertNoConflicts(next: AgentConfig[], existing: AgentConfig[]): void {
+  const nextIds = new Set<string>();
+  for (const cfg of next) {
+    if (nextIds.has(cfg.id)) throw new ConflictError(`duplicate agent id "${cfg.id}"`);
+    nextIds.add(cfg.id);
+  }
+
+  const combined = [...existing.filter((cfg) => !nextIds.has(cfg.id)), ...next];
+
+  const tokens = new Map<string, string>();
+  for (const cfg of combined) {
+    let token: string;
+    try {
+      token = resolveEnv(cfg.discord.tokenEnv);
+    } catch {
+      continue;
+    }
+    const previous = tokens.get(token);
+    if (previous && previous !== cfg.id) throw new ConflictError(`agents "${previous}" and "${cfg.id}" share a Discord bot token`);
+    tokens.set(token, cfg.id);
+  }
+
+  const routes = new Map<string, string>();
+  for (const cfg of combined) {
+    if (!cfg.interactions.enabled || !cfg.interactions.host) continue;
+    const key = `${cfg.interactions.host.toLowerCase()}\n${cfg.interactions.path}`;
+    const previous = routes.get(key);
+    if (previous && previous !== cfg.id) {
+      throw new ConflictError(`agents "${previous}" and "${cfg.id}" collide on interactions host/path`);
+    }
+    routes.set(key, cfg.id);
+  }
+}
+
+export function readConfigDocument(path: string): unknown {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new ValidationError(`failed to read config ${path}: ${msg}`);
+  }
+  try {
+    return path.endsWith(".json") ? JSON.parse(text) : parseYaml(text);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new ValidationError(`failed to parse config ${path}: ${msg}`);
+  }
 }
 
 function isDirectory(path: string): boolean {
@@ -167,41 +246,31 @@ function isDirectory(path: string): boolean {
   }
 }
 
+export function configFiles(path: string): string[] {
+  if (!isDirectory(path)) return [path];
+  return readdirSync(path)
+    .filter((name) => /\.(ya?ml|json)$/.test(name))
+    .sort()
+    .map((name) => join(path, name));
+}
+
 export function loadAgentConfigs(path: string): AgentConfig[] {
   const directory = isDirectory(path);
-  const files = directory
-    ? readdirSync(path)
-        .filter((name) => /\.ya?ml$/.test(name))
-        .sort()
-        .map((name) => join(path, name))
-    : [path];
+  const files = configFiles(path);
   if (files.length === 0) throw new Error(`no agent configs found in ${path}`);
 
   const agents: AgentConfig[] = files.map((file) => {
-    const cfg = parseConfigFile(file);
-    if (directory && !cfg.id) throw new Error(`invalid config ${file}: id is required in a config directory`);
-    return { ...cfg, id: cfg.id ?? "default" };
+    const raw = readConfigDocument(file);
+    if (directory && (!isRecord(raw) || raw.id === undefined)) {
+      throw new Error(`invalid config ${file}: id is required in a config directory`);
+    }
+    return parseAgentConfig(raw, directory ? { source: file } : { source: file, defaultId: "default" });
   });
 
-  const ids = new Set<string>();
-  const tokens = new Map<string, string>();
-  for (const agent of agents) {
-    if (ids.has(agent.id)) throw new Error(`duplicate agent id "${agent.id}"`);
-    ids.add(agent.id);
-    const token = resolveEnv(agent.discord.tokenEnv);
-    const previous = tokens.get(token);
-    if (previous) throw new Error(`agents "${previous}" and "${agent.id}" share a Discord bot token`);
-    tokens.set(token, agent.id);
-    if (directory && agent.interactions.enabled && !agent.interactions.host) {
-      throw new Error(`invalid config for agent "${agent.id}": interactions.enabled requires interactions.host`);
-    }
-  }
-
+  assertNoConflicts(agents, []);
   return agents;
 }
 
 export function intentsFrom(cfg: GatewayConfig): number {
   return cfg.discord.intents.reduce((acc, name) => acc | INTENT_BITS[name], 0);
 }
-
-

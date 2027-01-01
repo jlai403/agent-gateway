@@ -91,6 +91,7 @@ describe("multi-agent runtime", () => {
     writeConfig(dir, worker.port);
     const internalPort = freePort();
     const publicPort = freePort();
+    const dbPath = join(dir, "gateway.db");
     const proc = Bun.spawn([process.execPath, "src/index.ts"], {
       cwd: GATEWAY_DIR,
       stdout: "ignore",
@@ -99,7 +100,7 @@ describe("multi-agent runtime", () => {
         PATH: process.env.PATH ?? "",
         ALPHA_DISCORD_BOT_TOKEN: BOT_TOKEN,
         ALPHA_GATEWAY_TOKEN: GATEWAY_TOKEN,
-        GATEWAY_CONFIG: dir,
+        GATEWAY_DB: dbPath,
         INTERNAL_PORT: String(internalPort),
         PUBLIC_PORT: String(publicPort),
         DISCORD_GATEWAY_URL: `ws://127.0.0.1:${mock.port}/`,
@@ -122,6 +123,13 @@ describe("multi-agent runtime", () => {
         return false;
       }
     }, 3000, "internal /health");
+    const imported = Bun.spawn([process.execPath, "scripts/import.ts", dir], {
+      cwd: GATEWAY_DIR,
+      stdout: "ignore",
+      stderr: "ignore",
+      env: { PATH: process.env.PATH ?? "", GATEWAY_ADMIN_URL: `http://127.0.0.1:${internalPort}` },
+    });
+    expect(await imported.exited).toBe(0);
     await waitFor(() => mock.events.some((event) => event.op === 2), 3000, "IDENTIFY");
 
     const health = await fetch(`http://127.0.0.1:${internalPort}/agents/alpha/health`, {

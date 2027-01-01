@@ -13,7 +13,7 @@ One Discord WebSocket plus REST context for one bot token.
 _Avoid_: Socket, instance
 
 **Agent route**:
-The gateway's configuration, credentials, worker URL and behaviour for one agent.
+The gateway's configuration, credentials, worker URL and behaviour for one agent, persisted in SQLite and managed by the registry.
 _Avoid_: Route entry, server
 
 **Gateway**:
@@ -24,7 +24,7 @@ _Avoid_: Sidecar, gateway instance
 The Komodo stack containing the gateway container, shared Whisper service and the `agents` Docker network.
 
 **Registration**:
-Adding an agent route through its config file and secrets. Distinct from Discord provisioning.
+Adding, updating or deleting an agent route through the admin API or import, persisted in SQLite. Distinct from Discord provisioning.
 
 **Discord provisioning**:
 Creating/updating the Discord application, commands and interactions URL for an agent.
