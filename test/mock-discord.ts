@@ -151,3 +151,115 @@ function parseBody(raw: string): unknown {
     return null; // a malformed body is recorded as null, never a capture 500
   }
 }
+
+export type MultiMockEvent = { at: number; token: string | null; op: number; d: unknown };
+
+export type MultiMockAccount = { token: string; botUserId: string; username?: string };
+
+export type MultiMockDiscord = {
+  port: number;
+  events: MultiMockEvent[];
+  identifies(token: string): number;
+  closes(token: string): number;
+  isOpen(token: string): boolean;
+  pushMessage(token: string, d: unknown): void;
+  close(): Promise<void>;
+};
+
+export function startMultiMockDiscord(opts: { accounts: MultiMockAccount[]; heartbeatIntervalMs?: number }): MultiMockDiscord {
+  const events: MultiMockEvent[] = [];
+  const heartbeatIntervalMs = opts.heartbeatIntervalMs ?? 41250;
+  const accounts = new Map(opts.accounts.map((account) => [account.token, account]));
+  const clients = new Map<string, Set<ServerWebSocket<{ token?: string }>>>();
+  const closeCounts = new Map<string, number>();
+  const seqs = new Map<string, number>();
+
+  const server = Bun.serve<{ token?: string }>({
+    port: 0,
+    fetch(request, serve) {
+      if (serve.upgrade(request, { data: {} })) return;
+      return new Response("mock discord: websocket required", { status: 426 });
+    },
+    websocket: {
+      data: {} as { token?: string },
+      open(ws) {
+        const token = ws.data?.token ?? null;
+        events.push({ at: performance.now(), token, op: -1, d: { event: "open" } });
+        ws.send(frame(OP_HELLO, { heartbeat_interval: heartbeatIntervalMs }));
+      },
+      message(ws, data) {
+        const parsed = JSON.parse(String(data)) as { op: number; d: unknown };
+        const currentToken = ws.data?.token ?? null;
+        events.push({ at: performance.now(), token: currentToken, op: parsed.op, d: parsed.d });
+        if (parsed.op === OP_HEARTBEAT) {
+          ws.send(frame(OP_HEARTBEAT_ACK, null));
+          return;
+        }
+        if (parsed.op === OP_IDENTIFY) {
+          const identified = parsed.d as { token?: string } | null;
+          const token = identified?.token;
+          const account = token ? accounts.get(token) : undefined;
+          if (!account || !token) {
+            ws.close(4004, "authentication failed");
+            return;
+          }
+          ws.data.token = token;
+          events.push({ at: performance.now(), token, op: parsed.op, d: parsed.d });
+          let set = clients.get(token);
+          if (!set) {
+            set = new Set();
+            clients.set(token, set);
+          }
+          set.add(ws);
+          ws.send(dispatch(token, "READY", { user: { id: account.botUserId, username: account.username ?? "mock-bot" } }));
+        }
+      },
+      close(ws) {
+        const token = ws.data?.token;
+        if (!token) return;
+        closeCounts.set(token, (closeCounts.get(token) ?? 0) + 1);
+        clients.get(token)?.delete(ws);
+        events.push({ at: performance.now(), token, op: -2, d: { event: "close" } });
+      },
+    },
+  });
+
+  function frame(op: number, d: unknown): string {
+    return JSON.stringify({ t: null, s: null, op, d });
+  }
+
+  function dispatch(token: string, t: string, d: unknown): string {
+    const next = (seqs.get(token) ?? 0) + 1;
+    seqs.set(token, next);
+    return JSON.stringify({ t, s: next, op: OP_DISPATCH, d });
+  }
+
+  function identifies(token: string): number {
+    return events.filter((event) => event.token === token && event.op === OP_IDENTIFY).length;
+  }
+
+  function closes(token: string): number {
+    return closeCounts.get(token) ?? 0;
+  }
+
+  function isOpen(token: string): boolean {
+    return (clients.get(token)?.size ?? 0) > 0;
+  }
+
+  function pushMessage(token: string, d: unknown): void {
+    const set = clients.get(token);
+    const ws = set ? [...set][set.size - 1] : undefined;
+    if (!ws) throw new Error(`pushMessage: no gateway client for token ${token}`);
+    ws.send(dispatch(token, "MESSAGE_CREATE", d));
+  }
+
+  async function close(): Promise<void> {
+    for (const set of clients.values()) for (const ws of set) ws.close(1001, "mock shutting down");
+    server.stop(true);
+    await Bun.sleep(10);
+  }
+
+  const port = server.port;
+  if (typeof port !== "number") throw new Error("multi mock discord server was not assigned a port");
+  return { port, events, identifies, closes, isOpen, pushMessage, close };
+}

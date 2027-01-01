@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { createApp, handleMessage, type HandleMessageDeps } from "../src/app";
+import { createMultiAgentApp, handleMessage, type HandleMessageDeps, type MultiAgentContext } from "../src/app";
 import type { DiscordRest } from "../src/discord/rest";
 import type { InboundMessage } from "../src/discord/messages";
 import { createLogger } from "../src/log";
@@ -86,36 +86,60 @@ function turnHarness(
   };
 }
 
-describe("createApp", () => {
-  test("GET /health reports ok, the image version, and whether STT is configured", async () => {
+function appContext(rest: DiscordRest, extra: Partial<MultiAgentContext> = {}): MultiAgentContext {
+  return {
+    id: "alpha",
+    token: TOKEN,
+    rest,
+    health: () => ({ socket: "ready", status: "ready", intents: 33281, stt: false, worker: "http://worker:8080", botId: BOT_ID }),
+    ...extra,
+  };
+}
+
+describe("createMultiAgentApp", () => {
+  test("GET /health reports version and every agent", async () => {
     const { rest } = restSpy();
-    const app = createApp({ rest, token: TOKEN, version: "v9.9.9", sttConfigured: true });
+    const app = createMultiAgentApp([appContext(rest)], { version: "v9.9.9" });
 
     const res = await app.request("/health");
 
     expect(res.status).toBe(200);
-    // The version is how a deploy proves which image is serving: `ok:true` alone
-    // is satisfied by a sidecar from last week. STT is reported here because the
-    // worker's deploy gate no longer owns that config.
-    expect(await res.json()).toEqual({ ok: true, version: "v9.9.9", sha: null, stt: true });
+    expect(await res.json()).toMatchObject({
+      ok: true,
+      version: "v9.9.9",
+      sha: null,
+      agents: [{ id: "alpha", socket: "ready", status: "ready", stt: false }],
+    });
   });
 
   test("GET /health falls back to dev when no version is baked in", async () => {
     const { rest } = restSpy();
-    expect(await (await createApp({ rest, token: TOKEN }).request("/health")).json()).toEqual({
+    expect(await (await createMultiAgentApp([appContext(rest)]).request("/health")).json()).toMatchObject({
       ok: true,
       version: "dev",
       sha: null,
-      stt: false,
     });
   });
 
-  describe("POST /send", () => {
+  test("GET /agents/:id/health requires that agent's token", async () => {
+    const { rest } = restSpy();
+    const app = createMultiAgentApp([appContext(rest)], { version: "v9.9.9" });
+
+    expect((await app.request("/agents/alpha/health")).status).toBe(401);
+    expect((await app.request("/agents/alpha/health", { headers: { Authorization: "Bearer wrong" } })).status).toBe(401);
+
+    const res = await app.request("/agents/alpha/health", { headers: { Authorization: `Bearer ${TOKEN}` } });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ ok: true, id: "alpha", version: "v9.9.9", socket: "ready" });
+    expect((await app.request("/agents/nope/health")).status).toBe(404);
+  });
+
+  describe("POST /agents/:id/send", () => {
     test("missing bearer is rejected with 401 and never reaches discord", async () => {
       const { rest, sends } = restSpy();
-      const app = createApp({ rest, token: TOKEN });
+      const app = createMultiAgentApp([appContext(rest)]);
 
-      const res = await app.request("/send", postInit({ chatId: "discord:c1", body: "time for a feed" }));
+      const res = await app.request("/agents/alpha/send", postInit({ chatId: "discord:c1", body: "time for a feed" }));
 
       expect(res.status).toBe(401);
       expect(sends).toHaveLength(0);
@@ -123,14 +147,14 @@ describe("createApp", () => {
 
     test("a wrong or malformed bearer is rejected with 401", async () => {
       const { rest } = restSpy();
-      const app = createApp({ rest, token: TOKEN });
+      const app = createMultiAgentApp([appContext(rest)]);
 
       const wrong = await app.request(
-        "/send",
+        "/agents/alpha/send",
         postInit({ chatId: "discord:c1", body: "x" }, { Authorization: "Bearer nope" }),
       );
       const malformed = await app.request(
-        "/send",
+        "/agents/alpha/send",
         postInit({ chatId: "discord:c1", body: "x" }, { Authorization: `Bot ${TOKEN}` }),
       );
 
@@ -140,10 +164,10 @@ describe("createApp", () => {
 
     test("happy path strips the discord: prefix and returns { sent: true }", async () => {
       const { rest, sends } = restSpy();
-      const app = createApp({ rest, token: TOKEN });
+      const app = createMultiAgentApp([appContext(rest)]);
 
       const res = await app.request(
-        "/send",
+        "/agents/alpha/send",
         postInit({ chatId: "discord:c1", body: "time for a feed" }, { Authorization: `Bearer ${TOKEN}` }),
       );
 
@@ -154,18 +178,18 @@ describe("createApp", () => {
 
     test("a chatId without the prefix passes through unchanged", async () => {
       const { rest, sends } = restSpy();
-      const app = createApp({ rest, token: TOKEN });
+      const app = createMultiAgentApp([appContext(rest)]);
 
-      await app.request("/send", postInit({ chatId: "c1", body: "x" }, { Authorization: `Bearer ${TOKEN}` }));
+      await app.request("/agents/alpha/send", postInit({ chatId: "c1", body: "x" }, { Authorization: `Bearer ${TOKEN}` }));
 
       expect(sends).toEqual([{ channelId: "c1", content: "x" }]);
     });
 
     test("a malformed body is a 400, not a discord call", async () => {
       const { rest, sends } = restSpy();
-      const app = createApp({ rest, token: TOKEN });
+      const app = createMultiAgentApp([appContext(rest)]);
 
-      const res = await app.request("/send", postInit({ chatId: "discord:c1" }, { Authorization: `Bearer ${TOKEN}` }));
+      const res = await app.request("/agents/alpha/send", postInit({ chatId: "discord:c1" }, { Authorization: `Bearer ${TOKEN}` }));
 
       expect(res.status).toBe(400);
       expect(sends).toHaveLength(0);
@@ -178,9 +202,9 @@ describe("createApp", () => {
         },
         triggerTyping: async (): Promise<void> => {},
       } as unknown as DiscordRest;
-      const app = createApp({ rest, token: TOKEN });
+      const app = createMultiAgentApp([appContext(rest)]);
 
-      const res = await app.request("/send", postInit({ chatId: "discord:c1", body: "x" }, { Authorization: `Bearer ${TOKEN}` }));
+      const res = await app.request("/agents/alpha/send", postInit({ chatId: "discord:c1", body: "x" }, { Authorization: `Bearer ${TOKEN}` }));
 
       expect(res.status).toBe(502);
       expect(((await res.json()) as { error?: string }).error).toContain("403");

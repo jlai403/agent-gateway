@@ -7,6 +7,8 @@ COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --production
 
 COPY src ./src
+COPY scripts ./scripts
+RUN mkdir -p /app/data && chown bun:bun /app/data
 
 ARG GATEWAY_VERSION=dev
 ENV GATEWAY_VERSION=$GATEWAY_VERSION

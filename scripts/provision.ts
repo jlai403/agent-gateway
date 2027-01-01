@@ -2,10 +2,14 @@
 
 import { parseArgs } from "node:util";
 
-import { loadAgentConfigs, type AgentConfig } from "../src/config";
+import type { AgentConfig } from "../src/config";
 
-const API = "https://discord.com/api/v10";
+const DEFAULT_ADMIN_URL = "http://127.0.0.1:8090";
 const PERMISSIONS = 1024 | 2048 | 16384 | 65536 | 64;
+
+function discordApiBase(): string {
+  return process.env.DISCORD_API_BASE ?? "https://discord.com/api/v10";
+}
 
 function token(cfg: AgentConfig): string {
   const t = process.env[cfg.discord.tokenEnv];
@@ -19,7 +23,7 @@ async function discord(
   path: string,
   body?: unknown,
 ): Promise<{ status: number; json: any; text: string }> {
-  const res = await fetch(`${API}${path}`, {
+  const res = await fetch(`${discordApiBase()}${path}`, {
     method,
     headers: {
       Authorization: `Bot ${token(cfg)}`,
@@ -33,6 +37,19 @@ async function discord(
     json = text ? JSON.parse(text) : null;
   } catch {}
   return { status: res.status, json, text };
+}
+
+async function fetchAgents(): Promise<AgentConfig[]> {
+  const base = (process.env.GATEWAY_ADMIN_URL ?? DEFAULT_ADMIN_URL).replace(/\/$/, "");
+  const res = await fetch(`${base}/admin/agents`);
+  if (!res.ok) throw new Error(`GET ${base}/admin/agents failed: ${res.status} ${await res.text()}`);
+  const body = (await res.json()) as { agents?: Array<{ id?: string; config?: AgentConfig }> };
+  if (!Array.isArray(body.agents)) throw new Error("GET /admin/agents returned an unexpected payload");
+  return body.agents.map((entry) => {
+    const config = entry.config;
+    if (!config || typeof config !== "object") throw new Error(`agent "${entry.id ?? "?"}" has no config`);
+    return { ...config, id: config.id ?? entry.id ?? "" } as AgentConfig;
+  });
 }
 
 async function check(cfg: AgentConfig): Promise<number> {
@@ -124,14 +141,13 @@ async function main(): Promise<void> {
     },
     allowPositionals: true,
   });
-  const cfgPath = process.env.GATEWAY_CONFIG ?? "./config";
   const cmd = positionals[0];
   if (cmd !== "check" && cmd !== "apply" && cmd !== "invite") {
     console.error("usage: provision check|apply [--dry-run]|invite [--agent <id>]");
     process.exit(2);
   }
 
-  const all = loadAgentConfigs(cfgPath);
+  const all = await fetchAgents();
   const configs = values.agent ? all.filter((cfg) => cfg.id === values.agent) : all;
   if (configs.length === 0) {
     console.error(`no agent matching "${values.agent}"`);

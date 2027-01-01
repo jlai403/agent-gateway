@@ -1,6 +1,6 @@
 import { handleMessage, type AgentHealth, type MultiAgentContext } from "./app";
 import { intentsFrom, resolveEnv, type AgentConfig, type GatewayConfig } from "./config";
-import { DiscordGateway, type ReadyUser } from "./discord/gateway";
+import { DiscordGateway, type ReadyUser, type SocketState } from "./discord/gateway";
 import type { MessageFilter } from "./discord/messages";
 import { DiscordRest } from "./discord/rest";
 import { TypingScopes } from "./discord/typing-scopes";
@@ -22,6 +22,13 @@ export type AgentRuntime = MultiAgentContext & {
   filter: MessageFilter;
   gateway: DiscordGateway | null;
   botUser: ReadyUser | null;
+  accepting: boolean;
+  startController: AbortController;
+  preSocketStatus: SocketState;
+  track<T>(promise: Promise<T>): Promise<T>;
+  disable(): void;
+  stop(): Promise<void>;
+  drain(): Promise<void>;
 };
 
 function isBotUser(value: unknown): value is ReadyUser {
@@ -30,16 +37,52 @@ function isBotUser(value: unknown): value is ReadyUser {
   return typeof id === "string" && typeof username === "string";
 }
 
-async function waitForBotUser(rest: DiscordRest, logger: Logger): Promise<ReadyUser> {
+function cancelledError(): Error {
+  const err = new Error("agent start cancelled");
+  err.name = "AbortError";
+  return err;
+}
+
+function throwIfAborted(signal: AbortSignal): void {
+  if (signal.aborted) throw cancelledError();
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(cancelledError());
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(cancelledError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function waitForBotUser(
+  rest: DiscordRest,
+  logger: Logger,
+  signal: AbortSignal,
+  onAttempt: () => void,
+  onFailure: () => void,
+): Promise<ReadyUser> {
   for (let attempt = 0; ; attempt += 1) {
+    throwIfAborted(signal);
+    onAttempt();
     try {
       const me = await rest.getMe();
       if (isBotUser(me)) return me;
       logger.warn("GET /users/@me returned a malformed user payload; retrying");
     } catch (err) {
+      if (signal.aborted) throw cancelledError();
       logger.warn("GET /users/@me failed; retrying", err);
     }
-    await Bun.sleep(Math.min(1000 * 2 ** attempt, BACKOFF_CAP_MS));
+    throwIfAborted(signal);
+    onFailure();
+    await sleep(Math.min(1000 * 2 ** attempt, BACKOFF_CAP_MS), signal);
   }
 }
 
@@ -108,6 +151,16 @@ export function createAgentRuntime(config: AgentConfig): AgentRuntime {
   const filter = buildFilter(config);
   const typingScopes = new TypingScopes(rest, config.typing.intervalMs, logger);
   const interactions = buildInteractions(config, rest, worker, createLogger(`agent:${id}:interactions`, logOptions()));
+  const startController = new AbortController();
+  const inFlight = new Set<Promise<unknown>>();
+  let stopping: Promise<void> | null = null;
+
+  const status = (): SocketState => {
+    if (!runtime.accepting) return "stopped";
+    if (runtime.gateway) return runtime.gateway.socketState;
+    return runtime.preSocketStatus;
+  };
+
   let runtime!: AgentRuntime;
   runtime = {
     config,
@@ -123,20 +176,78 @@ export function createAgentRuntime(config: AgentConfig): AgentRuntime {
     interactions,
     gateway: null,
     botUser: null,
-    health: () => ({
-      socket: runtime.gateway?.socketState ?? "stopped",
+    accepting: true,
+    startController,
+    preSocketStatus: "connecting",
+    health: (): AgentHealth => ({
+      socket: status(),
+      status: status(),
       intents: intentsFrom(config),
       stt: transcribe !== null,
       worker: config.inbound.url,
       botId: runtime.botUser?.id ?? null,
     }),
+    track<T>(promise: Promise<T>): Promise<T> {
+      const tracked = promise
+        .catch((err): T => {
+          if (runtime.accepting) runtime.log.error("agent task failed", err);
+          else runtime.log.debug(`stopped agent task failed: ${err instanceof Error ? err.message : String(err)}`);
+          return undefined as T;
+        })
+        .finally(() => {
+          inFlight.delete(tracked);
+        });
+      inFlight.add(tracked);
+      return tracked;
+    },
+    disable(): void {
+      if (!runtime.accepting) return;
+      runtime.accepting = false;
+      if (!startController.signal.aborted) startController.abort();
+    },
+    stop(): Promise<void> {
+      runtime.disable();
+      if (!stopping) {
+        stopping = (async () => {
+          const gateway = runtime.gateway;
+          if (gateway) {
+            try {
+              await gateway.stop();
+            } catch (err) {
+              runtime.log.warn("failed to close discord socket", err);
+            }
+          }
+          runtime.typingScopes?.stopAll();
+        })();
+      }
+      return stopping;
+    },
+    drain(): Promise<void> {
+      return (async () => {
+        while (inFlight.size > 0) {
+          await Promise.allSettled([...inFlight]);
+        }
+      })();
+    },
   };
   return runtime;
 }
 
-export async function startAgent(runtime: AgentRuntime): Promise<void> {
+export async function startAgent(runtime: AgentRuntime, signal: AbortSignal = runtime.startController.signal): Promise<void> {
+  throwIfAborted(signal);
   const config = runtime.config;
-  const botUser = await waitForBotUser(runtime.rest, runtime.log);
+  const botUser = await waitForBotUser(
+    runtime.rest,
+    runtime.log,
+    signal,
+    () => {
+      runtime.preSocketStatus = "connecting";
+    },
+    () => {
+      runtime.preSocketStatus = "backoff";
+    },
+  );
+  throwIfAborted(signal);
   runtime.botUser = botUser;
 
   if (config.interactions.enabled && config.discord.applicationIdEnv) {
@@ -144,9 +255,11 @@ export async function startAgent(runtime: AgentRuntime): Promise<void> {
       await runtime.rest.putApplicationCommands(resolveEnv(config.discord.applicationIdEnv), config.commands);
       runtime.log.info(`commands synced: ${config.commands.length}`);
     } catch (err) {
+      if (signal.aborted) throw cancelledError();
       runtime.log.warn("command sync failed", err);
     }
   }
+  throwIfAborted(signal);
 
   const gateway = new DiscordGateway(
     {
@@ -158,29 +271,33 @@ export async function startAgent(runtime: AgentRuntime): Promise<void> {
     },
     {
       onMessage: (d, t) => {
+        if (!runtime.accepting || signal.aborted) return;
         if (!t || !config.events.forward.includes(t)) return;
         if (config.inbound.payload === "chat") {
           if (t !== "MESSAGE_CREATE") return;
-          void handleMessage(
-            {
-              rest: runtime.rest,
-              worker: runtime.worker,
-              log: runtime.log,
-              botUserId: botUser.id,
-              transcribe: runtime.transcribe,
-              filter: runtime.filter,
-              typingEnabled: config.typing.enabled,
-              voicePrefix: config.message.audio.prefix,
-            },
-            d,
-            t,
+          runtime.track(
+            handleMessage(
+              {
+                rest: runtime.rest,
+                worker: runtime.worker,
+                log: runtime.log,
+                botUserId: botUser.id,
+                transcribe: runtime.transcribe,
+                filter: runtime.filter,
+                typingEnabled: config.typing.enabled,
+                voicePrefix: config.message.audio.prefix,
+              },
+              d,
+              t,
+            ),
           );
           return;
         }
-        void runtime.worker.forwardEvent(t, d);
+        runtime.track(runtime.worker.forwardEvent(t, d));
       },
     },
   );
+  throwIfAborted(signal);
   runtime.gateway = gateway;
   gateway.start();
 }

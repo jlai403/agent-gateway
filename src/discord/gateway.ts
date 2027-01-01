@@ -76,13 +76,31 @@ export class DiscordGateway {
     this.openSocket();
   }
 
-  stop(): void {
+  stop(): Promise<void> {
     this.stopped = true;
     this.state = "stopped";
     this.clearHeartbeat();
     this.clearReconnect();
-    this.ws?.close(1000, "gateway stopped");
+    const ws = this.ws;
     this.ws = null;
+    if (!ws || ws.readyState === WebSocket.CLOSED) return Promise.resolve();
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        resolve();
+      };
+      ws.addEventListener("close", done, { once: true });
+      timer = setTimeout(done, 1000);
+      try {
+        ws.close(1000, "gateway stopped");
+      } catch {
+        done();
+      }
+    });
   }
 
   private openSocket(): void {
