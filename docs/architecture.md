@@ -10,76 +10,36 @@
 
 ```mermaid
 flowchart TB
-  subgraph EXT["External"]
-    DISCORD["Discord<br/>Gateway WSS + REST API"]
-    CDN["Discord CDN<br/>signed audio URLs"]
-    CF["Cloudflare tunnel<br/>agent-gateway.jlai.ca"]
-    KEV["Kev-4B llama-server<br/>192.168.20.15:11435"]
-    JEV["Jev API<br/>optional shadow"]
-    LLM["LLM endpoint<br/>OpenAI-compatible"]
-    HBC["Huckleberry cloud"]
-    BROWSER["Operator browser"]
+  subgraph Surfaces["Surfaces"]
+    Discord["Discord<br/>current"]
+    Future["Other surfaces — future<br/>Slack · WhatsApp · Web/API"]
   end
 
-  subgraph LXC["alpine-docker LXC"]
-    subgraph GWSTACK["stack: agent-gateway"]
-      GW["agent-gateway<br/>internal :8090 (not published)<br/>public :8091"]
-      WHISPER["whisper<br/>:9000"]
-    end
-
-    AGENTS{{"Docker network: agents"}}
-
-    subgraph CHASESTACK["stack: agent-chase"]
-      CHASE["agent-chase<br/>:8080"]
-      CHASEDASH["agent-chase-dashboard<br/>:4321 / host :8081"]
-      CHASEDB[("chase-data<br/>SQLite")]
-    end
-
-    subgraph WATSONSTACK["stack: agent-watson"]
-      WATSON["agent-watson<br/>:8080"]
-      WATSONDATA[("watson-data<br/>JSONL")]
-    end
-
-    subgraph HUCKSTACK["stack: hucklenanny"]
-      HUCK["hucklenanny<br/>:8080"]
-      HUCKDATA[("hucklenanny-data<br/>SQLite")]
-      HMCP["hucklenanny-mcp<br/>:8085"]
-      MMCP["medical-mcp<br/>:8086"]
+  subgraph Net["Docker network: agents"]
+    GW["agent-gateway<br/>internal :8090 · public :8091"]
+    Whisper["whisper :9000"]
+    subgraph Workers["Agent workers"]
+      Chase["agent-chase :8080"]
+      Watson["agent-watson :8080"]
+      Nanny["hucklenanny :8080"]
     end
   end
 
-  DISCORD <-->|"WSS bot connections + Bot REST"| GW
-  DISCORD -->|"signed interactions"| CF
-  CF -->|"HTTPS -> host :8091"| GW
-  GW -->|"GET signed audio attachment"| CDN
-  GW -->|"POST /asr"| WHISPER
+  Discord <-->|"WSS + REST + interactions"| GW
+  Future -.->|"future adapters"| GW
+  GW -->|"STT"| Whisper
+  GW <-->|"seam"| Chase
+  GW <-->|"seam"| Watson
+  GW <-->|"seam"| Nanny
+  Whisper ~~~ Chase
+  Whisper ~~~ Watson
+  Whisper ~~~ Nanny
 
-  GW <-->|"HTTP :8090 /agents/{id}/*<br/>per-agent Bearer token"| CHASE
-  GW <--> WATSON
-  GW <--> HUCK
-
-  GW --- AGENTS
-  CHASE --- AGENTS
-  WATSON --- AGENTS
-  HUCK --- AGENTS
-
-  CHASE --> CHASEDB
-  WATSON --> WATSONDATA
-  HUCK --> HUCKDATA
-  HUCK -->|"MCP :8085"| HMCP
-  HUCK -->|"MCP :8086"| MMCP
-  BROWSER -->|"chase.ts.jlai.ca -> :8081"| CHASEDASH
-  CHASEDASH -->|"CHASE_API_URL"| CHASE
-
-  CHASE -->|"POST /v1/systemone"| KEV
-  WATSON -->|"POST /v1/systemone"| KEV
-  CHASE -.->|"shadow sampling"| JEV
-  WATSON -.->|"optional second opinion"| JEV
-  HUCK -->|"chat completions"| LLM
-  HMCP -->|"HTTPS"| HBC
+  classDef future stroke-dasharray: 5 5;
+  class Future future;
 ```
 
-All containers write JSON logs to stdout. Docker's `logs.central` label ships them to VictoriaLogs; the gateway can also ship its lines to a worker's `POST /log` endpoint. The worker stacks join the external `agents` network so they can reach `agent-gateway` and the shared Whisper service by container DNS name.
+Discord is the only implemented surface today; the dashed box marks future transport adapters behind the gateway. All containers write JSON logs to stdout. Docker's `logs.central` label ships them to VictoriaLogs; the gateway can also ship its lines to a worker's `POST /log` endpoint. The worker stacks join the external `agents` network so they can reach `agent-gateway` and the shared Whisper service by container DNS name.
 
 ### Ports and networks
 
@@ -101,47 +61,14 @@ The internal listener is never published. The public listener serves signed Disc
 
 ```mermaid
 flowchart LR
-  subgraph EXT["External"]
-    D["Discord"]
-    W["Worker"]
-    STT["whisper :9000"]
-    CDN["Discord CDN"]
-  end
+  Discord["Discord"]
+  Gateway["agent-gateway<br/>transport · STT · typing · interactions"]
+  Worker["worker<br/>chase · watson · hucklenanny"]
+  Owned["worker-owned<br/>state · models · sidecars"]
 
-  subgraph GW["agent-gateway — one Bun process"]
-    CFG["GATEWAY_CONFIG YAML<br/>validate + env refs"] --> RT["AgentRuntime per agent id"]
-
-    subgraph RUNTIME["per-agent runtime"]
-      direction TB
-      SOCK["DiscordGateway<br/>one WS per bot token"]
-      CLS["chat pipeline<br/>classify -> STT -> typing"]
-      WC["WorkerClient"]
-      IH["interaction handler<br/>Ed25519 + defer logic"]
-      REST["DiscordRest<br/>rate-limit handling"]
-      LOG["scoped logger<br/>JSON stdout + shipper"]
-    end
-
-    INTERNAL["internal Hono :8090<br/>/health + /agents/{id}/*"]
-    PUBLIC["public Hono :8091<br/>Host + interactions.path"]
-  end
-
-  CFG --> RUNTIME
-  D <-->|"WSS"| SOCK
-  SOCK -->|"payload=chat"| CLS
-  SOCK -->|"payload=event"| WC
-  CLS -->|"audio"| STT
-  CLS -->|"text"| WC
-  CLS -->|"GET attachment"| CDN
-  CLS -->|"reply / typing"| REST
-  REST <-->|"Bot REST"| D
-  WC -->|"gateway -> worker<br/>/inbound, /discord/events,<br/>/discord/interactions, /log"| W
-  W -->|"worker -> gateway<br/>/agents/{id}/* Bearer"| INTERNAL
-  INTERNAL --> REST
-  D -->|"signed POST"| PUBLIC
-  PUBLIC --> IH
-  IH -->|"forwardInteraction"| WC
-  IH -->|"defer + PATCH @original"| REST
-  LOG -.->|"optional POST /log"| W
+  Discord <-->|"WSS + REST + signed interactions"| Gateway
+  Gateway <-->|"HTTP seam · per-agent token"| Worker
+  Worker --> Owned
 ```
 
 ### Boot and isolation
@@ -229,33 +156,15 @@ Chat responses: a non-empty `text` is posted to the channel; a non-retryable `er
 
 ```mermaid
 sequenceDiagram
-  autonumber
   participant D as Discord
-  participant G as agent-gateway
+  participant G as Gateway
   participant W as Worker
-  participant S as Whisper
 
-  D->>G: MESSAGE_CREATE over WSS
-  G->>G: check events.forward
-  G->>G: classify bot / mention / audio rules
-  G->>D: POST /typing, then every typing.intervalMs
-  alt audio attachment and transcribe mode
-    G->>D: GET signed audio URL
-    G->>S: POST /asr
-    S-->>G: transcript
-  end
-  G->>W: POST /inbound { chatId, speaker, text }
-  alt text response
-    W-->>G: { text }
-    G->>D: POST /channels/:id/messages
-  else retryable error
-    W-->>G: { error, retryable: true }
-    G->>G: log warning, post nothing
-  else non-retryable error
-    W-->>G: { error }
-    G->>D: post "Something went wrong: ..."
-  end
-  G->>G: stop typing ticker
+  D->>G: message or voice note
+  G->>G: filter · transcribe · typing
+  G->>W: { chatId, speaker, text }
+  W-->>G: { text }
+  G->>D: reply
 ```
 
 Filter decisions are logged with the drop reason (`malformed`, `bot-author`, `no-mention`). Bot-authored messages are dropped by default; mention-only mode drops text messages that do not mention the bot, while voice notes pass when audio handling is enabled.
@@ -264,42 +173,13 @@ Filter decisions are logged with the drop reason (`malformed`, `bot-author`, `no
 
 The public listener receives `POST` requests on port 8091. It matches the lowercased `Host` header and exact path against each agent's `interactions.host` and `interactions.path`; unmatched requests return 404, and matched non-POST requests return 405.
 
-```mermaid
-sequenceDiagram
-  autonumber
-  participant D as Discord
-  participant P as Public listener :8091
-  participant I as Interaction handler
-  participant W as Worker
-  participant R as Discord REST
+1. Verify the Ed25519 signature over `timestamp + raw body`; reject timestamps older than 5 minutes and requests without a signature.
+2. Answer type 1 PING with `{ type: 1 }`.
+3. Reject a `custom_id` outside the agent prefix with an ephemeral "Unknown command."
+4. With `defer` disabled, return the worker response verbatim, or "No response."
+5. With `defer` enabled, race the worker against `deferWindowMs` (max 2500ms). Type 8 (autocomplete) and type 9 (modal submit) responses that arrive in time return verbatim; otherwise reply with type 5 (or type 6 for components) and PATCH `@original` when the worker response arrives.
 
-  D->>P: signed interaction request
-  P->>I: raw request (matched Host + path)
-  I->>I: verify Ed25519 over timestamp + raw body, max age 5 minutes
-  alt type 1 PING
-    I-->>D: { type: 1 }
-  else custom_id outside prefix
-    I-->>D: ephemeral "Unknown command."
-  else defer disabled
-    I->>W: POST /discord/interactions
-    W-->>I: response
-    I-->>D: worker response, or "No response."
-  else defer enabled
-    I->>W: POST /discord/interactions
-    alt worker returns type 8 or 9 within deferWindowMs
-      W-->>I: response
-      I-->>D: response verbatim
-    else other response or window expires
-      I-->>D: { type: 5 } or { type: 6 } for components
-      Note over I,W: wait for in-flight response if needed
-      W-->>I: response
-      I->>R: PATCH /webhooks/{appId}/{token}/messages/@original
-      R->>D: edit original message
-    end
-  end
-```
-
-Verification uses the raw request bytes, not re-serialized JSON. `deferWindowMs` is clamped to at most 2500ms. Deferred responses use type 5 for channel messages and type 6 for component updates. A worker response of type 8 (autocomplete) or 9 (modal submit) that arrives within the window is returned verbatim.
+Verification uses the raw request bytes, not re-serialized JSON.
 
 ## Registration, provisioning, and deploy
 
