@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import type { InboundMessage } from "../src/discord/messages";
+import { createLogger } from "../src/log";
 import { WorkerClient } from "../src/worker-client";
 
 const WORKER_URL = "http://worker.test";
@@ -20,7 +21,12 @@ function stubFetch(respond: () => Response | Promise<Response>): { fetchImpl: ty
 const mention: InboundMessage = { chatId: "discord:c1", speaker: "Dad", text: "when was the last feed?" };
 
 function newWorker(fetchImpl: typeof fetch): WorkerClient {
-  return new WorkerClient({ url: WORKER_URL, token: TOKEN, fetchImpl });
+  return new WorkerClient({ baseUrl: WORKER_URL, token: TOKEN, fetchImpl });
+}
+
+function captureLog(): { log: ReturnType<typeof createLogger>; lines: string[] } {
+  const lines: string[] = [];
+  return { log: createLogger("worker-test", { level: "debug", write: (line) => lines.push(line) }), lines };
 }
 
 describe("WorkerClient", () => {
@@ -127,6 +133,96 @@ describe("WorkerClient", () => {
       expect(result.error).toBe("connect ECONNREFUSED 127.0.0.1:1");
       expect(result.retryable).toBeUndefined();
       expect(result.text).toBeUndefined();
+    });
+  });
+
+  describe("forwardEvent", () => {
+    test("POSTs /discord/events with the dispatch envelope and bearer token", async () => {
+      const { fetchImpl, calls } = stubFetch(() => new Response(null, { status: 204 }));
+
+      await newWorker(fetchImpl).forwardEvent("MESSAGE_REACTION_ADD", {
+        channel_id: "c1",
+        guild_id: "g1",
+        user_id: "u1",
+      });
+
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.url).toBe(`${WORKER_URL}/discord/events`);
+      expect(calls[0]!.init?.headers).toEqual({ Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" });
+      expect(JSON.parse(String(calls[0]!.init?.body))).toEqual({
+        type: "MESSAGE_REACTION_ADD",
+        channelId: "c1",
+        guildId: "g1",
+        event: { channel_id: "c1", guild_id: "g1", user_id: "u1" },
+      });
+    });
+
+    test("retries network failures according to retry config", async () => {
+      let attempt = 0;
+      const calls: string[] = [];
+      const fetchImpl = (async (input: RequestInfo | URL) => {
+        calls.push(String(input));
+        attempt += 1;
+        if (attempt === 1) throw new Error("ECONNRESET");
+        return new Response(null, { status: 204 });
+      }) as typeof fetch;
+      const { log } = captureLog();
+      const worker = new WorkerClient({ baseUrl: WORKER_URL, token: TOKEN, fetchImpl, retry: { attempts: 2, backoffMs: 0 }, log });
+
+      await worker.forwardEvent("MESSAGE_REACTION_ADD", { channel_id: "c1" });
+
+      expect(calls).toHaveLength(2);
+    });
+
+    test("404 logs consumer not ready and does not retry", async () => {
+      const { fetchImpl, calls } = stubFetch(() => new Response("nf", { status: 404 }));
+      const { log, lines } = captureLog();
+      const worker = new WorkerClient({ baseUrl: WORKER_URL, token: TOKEN, fetchImpl, retry: { attempts: 3, backoffMs: 0 }, log });
+
+      await worker.forwardEvent("MESSAGE_REACTION_ADD", {});
+
+      expect(calls).toHaveLength(1);
+      expect(lines.some((line) => line.includes("consumer not ready (404) for MESSAGE_REACTION_ADD"))).toBe(true);
+    });
+  });
+
+  describe("forwardInteraction", () => {
+    test("POSTs /discord/interactions and returns the consumer body", async () => {
+      const { fetchImpl, calls } = stubFetch(() => Response.json({ type: 9, data: { title: "Kw" } }));
+      const interaction = { type: 3, data: { custom_id: "deal:prefs:kw" } };
+
+      const result = await newWorker(fetchImpl).forwardInteraction(interaction);
+
+      expect(result).toEqual({ type: 9, data: { title: "Kw" } });
+      expect(calls[0]!.url).toBe(`${WORKER_URL}/discord/interactions`);
+      expect(JSON.parse(String(calls[0]!.init?.body))).toEqual({ type: "INTERACTION", interaction });
+    });
+
+    test("a non-2xx response logs and returns null", async () => {
+      const { fetchImpl } = stubFetch(() => new Response("boom", { status: 500 }));
+      const { log, lines } = captureLog();
+      const worker = new WorkerClient({ baseUrl: WORKER_URL, token: TOKEN, fetchImpl, log });
+
+      expect(await worker.forwardInteraction({ type: 2 })).toBeNull();
+      expect(lines.some((line) => line.includes("consumer returned 500"))).toBe(true);
+    });
+  });
+
+  describe("shipLogs", () => {
+    test("POSTs the lines batch to /log with the bearer token", async () => {
+      const { fetchImpl, calls } = stubFetch(() => Response.json({ accepted: 2 }));
+
+      await newWorker(fetchImpl).shipLogs(['{"msg":"a"}', '{"msg":"b"}']);
+
+      expect(calls[0]!.url).toBe(`${WORKER_URL}/log`);
+      expect(calls[0]!.init?.headers).toEqual({ Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" });
+      expect(JSON.parse(String(calls[0]!.init?.body))).toEqual({ lines: ['{"msg":"a"}', '{"msg":"b"}'] });
+    });
+
+    test("a non-2xx response rejects with the status", async () => {
+      const { fetchImpl } = stubFetch(() => new Response("nf", { status: 404 }));
+
+      await expect(newWorker(fetchImpl).shipLogs(["1"])).rejects.toThrow("worker HTTP 404");
     });
   });
 });

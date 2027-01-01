@@ -60,74 +60,47 @@ function buildTranscriber(config: GatewayConfig, logger: Logger): Transcriber | 
   );
 }
 
-function buildInteractions(config: GatewayConfig, token: string, logger: Logger): InteractionDeps | undefined {
+function buildInteractions(config: GatewayConfig, worker: WorkerClient, logger: Logger): InteractionDeps | undefined {
   if (!config.interactions.enabled || !config.discord.publicKeyEnv || !config.discord.applicationIdEnv) return undefined;
   return {
     publicKey: secret(config, config.discord.publicKeyEnv),
     applicationId: secret(config, config.discord.applicationIdEnv),
     host: config.interactions.host,
-    consumerUrl: config.inbound.url,
-    consumerToken: token,
+    worker,
     prefix: config.interactions.prefix,
     path: config.interactions.path,
-    interactionsUrl: config.interactions.url,
     defer: config.interactions.defer,
     deferWindowMs: config.interactions.deferWindowMs,
-    timeoutMs: config.inbound.timeoutMs,
     log: logger,
   };
-}
-
-function createLogSink(config: AgentConfig, token: string): ((line: string) => void) | undefined {
-  if (!config.logging.shipUrl) return undefined;
-  const shipper = createLogShipper({
-    url: config.logging.shipUrl,
-    token,
-    onError: (message) => console.error(JSON.stringify({ t: new Date().toISOString(), level: "warn", scope: "logShip", msg: message })),
-  });
-  return (line) => shipper.push(line);
-}
-
-async function forwardEvent(runtime: AgentRuntime, t: string, d: unknown): Promise<void> {
-  const config = runtime.config;
-  const channelId = (d as { channel_id?: string } | null)?.channel_id;
-  const guildId = (d as { guild_id?: string } | null)?.guild_id;
-  const body = { type: t, channelId, guildId, event: d };
-  const retry = config.inbound.retry;
-  for (let i = 0; i < retry.attempts; i += 1) {
-    try {
-      const res = await fetch(config.inbound.url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${runtime.token}` },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(config.inbound.timeoutMs),
-      });
-      if (res.ok) return;
-      if (res.status === 404 || res.status === 502) {
-        runtime.log.warn(`consumer not ready (${res.status}) for ${t}`);
-        return;
-      }
-      runtime.log.warn(`consumer returned ${res.status} for ${t}`);
-      return;
-    } catch (err) {
-      runtime.log.warn(`forward ${t} failed (attempt ${i + 1}/${retry.attempts})`, err);
-      if (i < retry.attempts - 1) await Bun.sleep(retry.backoffMs);
-    }
-  }
 }
 
 export function createAgentRuntime(config: AgentConfig): AgentRuntime {
   const id = config.id;
   const botToken = secret(config, config.discord.tokenEnv);
   const token = secret(config, config.inbound.authEnv);
-  const sink = createLogSink(config, token);
-  const logger = createLogger(`agent:${id}`, { sink });
+  let sink: ((line: string) => void) | undefined;
+  const logOptions = () => (config.logging.shipUrl ? { sink: (line: string) => sink?.(line) } : {});
+  const logger = createLogger(`agent:${id}`, logOptions());
   const rest = new DiscordRest({ token: botToken, apiBase: process.env.DISCORD_API_BASE || undefined });
-  const worker = new WorkerClient({ url: config.inbound.url, token, timeoutMs: config.inbound.timeoutMs });
-  const transcribe = buildTranscriber(config, createLogger(`agent:${id}:stt`, { sink }));
+  const worker = new WorkerClient({
+    baseUrl: config.inbound.url,
+    token,
+    timeoutMs: config.inbound.timeoutMs,
+    retry: config.inbound.retry,
+    log: logger,
+  });
+  if (config.logging.shipUrl) {
+    const shipper = createLogShipper({
+      send: (lines) => worker.shipLogs(lines),
+      onError: (message) => console.error(JSON.stringify({ t: new Date().toISOString(), level: "warn", scope: "logShip", msg: message })),
+    });
+    sink = (line) => shipper.push(line);
+  }
+  const transcribe = buildTranscriber(config, createLogger(`agent:${id}:stt`, logOptions()));
   const filter = buildFilter(config);
   const typingScopes = new TypingScopes(rest, config.typing.intervalMs, logger);
-  const interactions = buildInteractions(config, token, createLogger(`agent:${id}:interactions`, { sink }));
+  const interactions = buildInteractions(config, worker, createLogger(`agent:${id}:interactions`, logOptions()));
   let runtime!: AgentRuntime;
   runtime = {
     config,
@@ -200,7 +173,7 @@ export async function startAgent(runtime: AgentRuntime): Promise<void> {
           );
           return;
         }
-        void forwardEvent(runtime, t, d);
+        void runtime.worker.forwardEvent(t, d);
       },
     },
   );

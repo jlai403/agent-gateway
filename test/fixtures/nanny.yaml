@@ -20,7 +20,7 @@ message:
     prefix: "[voice note] "
 
 inbound:
-  url: http://nanny:8080/inbound
+  url: http://nanny:8080
   authEnv: GATEWAY_TOKEN
   payload: chat
   timeoutMs: 90000
@@ -41,4 +41,4 @@ typing:
 logging:
   format: json
   level: info
-  shipUrl: http://nanny:8080/log
+  shipUrl: http://nanny:8080

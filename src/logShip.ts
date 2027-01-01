@@ -11,9 +11,7 @@
 // incident per batch.
 
 export interface LogShipperOptions {
-  url: string;
-  token: string;
-  fetchImpl?: typeof fetch;
+  send: (lines: string[]) => Promise<void>;
   batchMs?: number;
   maxLines?: number;
   onError?: (message: string) => void;
@@ -29,10 +27,8 @@ const DEFAULT_BATCH_MS = 2000;
 const DEFAULT_MAX_LINES = 50;
 
 export function createLogShipper(opts: LogShipperOptions): LogShipper {
-  const fetchImpl = opts.fetchImpl ?? fetch;
   const batchMs = opts.batchMs ?? DEFAULT_BATCH_MS;
   const maxLines = opts.maxLines ?? DEFAULT_MAX_LINES;
-  const endpoint = `${opts.url.replace(/\/$/, "")}/log`;
 
   let pending: string[] = [];
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -55,15 +51,7 @@ export function createLogShipper(opts: LogShipperOptions): LogShipper {
     const batch = pending;
     pending = [];
     try {
-      const res = await fetchImpl(endpoint, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${opts.token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ lines: batch }),
-      });
-      if (!res.ok && !warned) {
-        warned = true;
-        opts.onError?.(`POST /log answered ${res.status}; gateway lines stay on stdout only`);
-      }
+      await opts.send(batch);
     } catch (err) {
       if (!warned) {
         warned = true;
