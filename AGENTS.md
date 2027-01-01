@@ -1,6 +1,6 @@
 # Agent Gateway — AGENTS.md
 
-Multi-agent Discord transport gateway. Design decisions: `docs/adr/0001-multi-agent-gateway.md`. Vocabulary: `GLOSSARY.md`.
+Multi-agent Discord transport gateway. Architecture: `docs/architecture.md`. Design decisions: `docs/adr/0001-multi-agent-gateway.md`. Vocabulary: `GLOSSARY.md`.
 
 ## Invariants
 
