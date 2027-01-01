@@ -2,7 +2,7 @@ import { createPublicKey, verify as verifySig } from "node:crypto";
 import { createLogger, type Logger } from "../log";
 import type { WorkerClient } from "../worker-client";
 
-const log = createLogger("interactions");
+const log = createLogger("discord:interactions");
 
 export type DiscordInteractionRoute = {
   host?: string;
