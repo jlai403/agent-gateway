@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 
 import type { DiscordRest } from "./discord/rest";
 import { classifyMessage, type InboundMessage, type MessageFilter, DEFAULT_MESSAGE_FILTER } from "./discord/messages";
@@ -41,6 +41,119 @@ export type MultiAppOptions = {
   version?: string;
 };
 
+type RouteContext = Pick<MultiAgentContext, "token" | "rest" | "typingScopes" | "interactions">;
+
+type RouteOptions = {
+  basePath?: string;
+  sendLabel?: string;
+};
+
+function bearer(request: Request): string {
+  const auth = request.headers.get("Authorization") ?? "";
+  return auth.replace(/^Bearer\s+/i, "").trim();
+}
+
+function authFailure(c: Context, ctx: RouteContext): Response | null {
+  const token = bearer(c.req.raw);
+  if (!token || token !== ctx.token) return c.json({ error: "unauthorized" }, 401);
+  return null;
+}
+
+async function readBody(c: Context): Promise<unknown> {
+  return await c.req.json().catch(() => null);
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function registerAgentRoutes(app: Hono, ctx: RouteContext, opts: RouteOptions = {}): void {
+  const basePath = opts.basePath ?? "";
+  const sendLabel = opts.sendLabel ?? `${basePath}/send`;
+
+  app.post(`${basePath}/send`, async (c) => {
+    const denied = authFailure(c, ctx);
+    if (denied) return denied;
+    const body = await readBody(c);
+    if (!isSendBody(body)) return c.json({ error: `POST ${sendLabel} requires { chatId, body }` }, 400);
+    try {
+      const msg = await ctx.rest.sendMessage(channelIdOf(body.chatId), body.body);
+      return c.json({ sent: true, messageId: (msg as { id?: string })?.id ?? null });
+    } catch (err) {
+      return c.json({ error: errorText(err) }, 502);
+    }
+  });
+
+  app.patch(`${basePath}/messages/:channelId/:messageId`, async (c) => {
+    const denied = authFailure(c, ctx);
+    if (denied) return denied;
+    const body = await readBody(c);
+    if (!isObject(body)) return c.json({ error: "bad body" }, 400);
+    try {
+      await ctx.rest.editMessage(c.req.param("channelId"), c.req.param("messageId"), body as { content?: string; components?: unknown });
+      return c.json({ edited: true });
+    } catch (err) {
+      return c.json({ error: errorText(err) }, 502);
+    }
+  });
+
+  app.post(`${basePath}/react`, async (c) => {
+    const denied = authFailure(c, ctx);
+    if (denied) return denied;
+    const body = await readBody(c);
+    if (!isObject(body)) return c.json({ error: "bad body" }, 400);
+    const { channelId, messageId, emoji } = body;
+    if (typeof channelId !== "string" || typeof messageId !== "string" || typeof emoji !== "string") {
+      return c.json({ error: "requires { channelId, messageId, emoji }" }, 400);
+    }
+    try {
+      await ctx.rest.addReaction(channelId, messageId, emoji);
+      return c.json({ reacted: true });
+    } catch (err) {
+      return c.json({ error: errorText(err) }, 502);
+    }
+  });
+
+  app.post(`${basePath}/typing`, async (c) => {
+    const denied = authFailure(c, ctx);
+    if (denied) return denied;
+    const body = await readBody(c);
+    if (!isObject(body)) return c.json({ error: "bad body" }, 400);
+    const { channelId } = body;
+    if (typeof channelId !== "string") return c.json({ error: "requires { channelId }" }, 400);
+    try {
+      await ctx.rest.triggerTyping(channelId);
+      return c.json({ ok: true });
+    } catch (err) {
+      return c.json({ error: errorText(err) }, 502);
+    }
+  });
+
+  app.post(`${basePath}/work`, async (c) => {
+    const denied = authFailure(c, ctx);
+    if (denied) return denied;
+    const body = await readBody(c);
+    if (!isObject(body)) return c.json({ error: "bad body" }, 400);
+    const { channelId, requestId } = body;
+    if (typeof channelId !== "string" || typeof requestId !== "string") {
+      return c.json({ error: "requires { channelId, requestId }" }, 400);
+    }
+    ctx.typingScopes?.start(channelId, requestId);
+    return c.json({ ok: true });
+  });
+
+  app.post(`${basePath}/done`, async (c) => {
+    const denied = authFailure(c, ctx);
+    if (denied) return denied;
+    const body = await readBody(c);
+    if (!isObject(body)) return c.json({ error: "bad body" }, 400);
+    const { requestId, channelId } = body;
+    if (typeof requestId !== "string") return c.json({ error: "requires { requestId }" }, 400);
+    if (ctx.typingScopes) ctx.typingScopes.stop(typeof channelId === "string" ? channelId : "", requestId);
+    return c.json({ ok: true });
+  });
+}
+
 export function createApp(deps: AppDeps): Hono {
   const app = new Hono();
 
@@ -48,96 +161,11 @@ export function createApp(deps: AppDeps): Hono {
     c.json({ ok: true, version: deps.version ?? "dev", sha: process.env.GIT_SHA ?? null, stt: deps.sttConfigured === true }),
   );
 
-  app.post("/send", async (c) => {
-    const auth = c.req.header("Authorization") ?? "";
-    const token = auth.replace(/^Bearer\s+/i, "").trim();
-    if (!token || token !== deps.token) {
-      return c.json({ error: "unauthorized" }, 401);
-    }
-    const body = await c.req.json().catch(() => null);
-    if (!isSendBody(body)) {
-      return c.json({ error: "POST /send requires { chatId, body }" }, 400);
-    }
-    try {
-      const msg = await deps.rest.sendMessage(channelIdOf(body.chatId), body.body);
-      return c.json({ sent: true, messageId: (msg as any)?.id ?? null });
-    } catch (err) {
-      return c.json({ error: errorText(err) }, 502);
-    }
-  });
-
-  app.patch("/messages/:channelId/:messageId", async (c) => {
-    const auth = c.req.header("Authorization") ?? "";
-    const token = auth.replace(/^Bearer\s+/i, "").trim();
-    if (!token || token !== deps.token) return c.json({ error: "unauthorized" }, 401);
-    const body = await c.req.json().catch(() => null);
-    if (typeof body !== "object" || body === null) return c.json({ error: "bad body" }, 400);
-    try {
-      await deps.rest.editMessage(c.req.param("channelId"), c.req.param("messageId"), body as { content?: string; components?: unknown });
-      return c.json({ edited: true });
-    } catch (err) {
-      return c.json({ error: errorText(err) }, 502);
-    }
-  });
-
-  app.post("/react", async (c) => {
-    const auth = c.req.header("Authorization") ?? "";
-    const token = auth.replace(/^Bearer\s+/i, "").trim();
-    if (!token || token !== deps.token) return c.json({ error: "unauthorized" }, 401);
-    const body = await c.req.json().catch(() => null);
-    if (typeof body !== "object" || body === null) return c.json({ error: "bad body" }, 400);
-    const { channelId, messageId, emoji } = body as Record<string, unknown>;
-    if (typeof channelId !== "string" || typeof messageId !== "string" || typeof emoji !== "string") {
-      return c.json({ error: "requires { channelId, messageId, emoji }" }, 400);
-    }
-    try {
-      await deps.rest.addReaction(channelId, messageId, emoji);
-      return c.json({ reacted: true });
-    } catch (err) {
-      return c.json({ error: errorText(err) }, 502);
-    }
-  });
-
-  app.post("/typing", async (c) => {
-    const auth = c.req.header("Authorization") ?? "";
-    const token = auth.replace(/^Bearer\s+/i, "").trim();
-    if (!token || token !== deps.token) return c.json({ error: "unauthorized" }, 401);
-    const body = await c.req.json().catch(() => null);
-    if (typeof body !== "object" || body === null) return c.json({ error: "bad body" }, 400);
-    const { channelId } = body as Record<string, unknown>;
-    if (typeof channelId !== "string") return c.json({ error: "requires { channelId }" }, 400);
-    try {
-      await deps.rest.triggerTyping(channelId);
-      return c.json({ ok: true });
-    } catch (err) {
-      return c.json({ error: errorText(err) }, 502);
-    }
-  });
-
-  app.post("/work", async (c) => {
-    const auth = c.req.header("Authorization") ?? "";
-    const token = auth.replace(/^Bearer\s+/i, "").trim();
-    if (!token || token !== deps.token) return c.json({ error: "unauthorized" }, 401);
-    const body = await c.req.json().catch(() => null);
-    if (typeof body !== "object" || body === null) return c.json({ error: "bad body" }, 400);
-    const { channelId, requestId } = body as Record<string, unknown>;
-    if (typeof channelId !== "string" || typeof requestId !== "string") {
-      return c.json({ error: "requires { channelId, requestId }" }, 400);
-    }
-    deps.typingScopes?.start(channelId, requestId);
-    return c.json({ ok: true });
-  });
-
-  app.post("/done", async (c) => {
-    const auth = c.req.header("Authorization") ?? "";
-    const token = auth.replace(/^Bearer\s+/i, "").trim();
-    if (!token || token !== deps.token) return c.json({ error: "unauthorized" }, 401);
-    const body = await c.req.json().catch(() => null);
-    if (typeof body !== "object" || body === null) return c.json({ error: "bad body" }, 400);
-    const { requestId, channelId } = body as Record<string, unknown>;
-    if (typeof requestId !== "string") return c.json({ error: "requires { requestId }" }, 400);
-    if (deps.typingScopes) deps.typingScopes.stop(typeof channelId === "string" ? channelId : "", requestId);
-    return c.json({ ok: true });
+  registerAgentRoutes(app, {
+    token: deps.token,
+    rest: deps.rest,
+    typingScopes: deps.typingScopes,
+    interactions: deps.interactions,
   });
 
   if (deps.interactions) {
@@ -148,15 +176,6 @@ export function createApp(deps: AppDeps): Hono {
   }
 
   return app;
-}
-
-function bearer(request: Request): string {
-  const auth = request.headers.get("Authorization") ?? "";
-  return auth.replace(/^Bearer\s+/i, "").trim();
-}
-
-function findContext(contexts: MultiAgentContext[], id: string): MultiAgentContext | undefined {
-  return contexts.find((ctx) => ctx.id === id);
 }
 
 export function createMultiAgentApp(contexts: MultiAgentContext[], opts: MultiAppOptions = {}): Hono {
@@ -173,100 +192,15 @@ export function createMultiAgentApp(contexts: MultiAgentContext[], opts: MultiAp
     }),
   );
 
-  app.get("/agents/:id/health", (c) => {
-    const ctx = findContext(contexts, c.req.param("id"));
-    if (!ctx) return c.json({ error: "not found" }, 404);
-    if (bearer(c.req.raw) !== ctx.token) return c.json({ error: "unauthorized" }, 401);
-    return c.json({ ok: true, id: ctx.id, version, sha, ...ctx.health() });
-  });
-
-  app.post("/agents/:id/send", async (c) => {
-    const ctx = findContext(contexts, c.req.param("id"));
-    if (!ctx) return c.json({ error: "not found" }, 404);
-    if (bearer(c.req.raw) !== ctx.token) return c.json({ error: "unauthorized" }, 401);
-    const body = await c.req.json().catch(() => null);
-    if (!isSendBody(body)) return c.json({ error: "POST /agents/:id/send requires { chatId, body }" }, 400);
-    try {
-      const msg = await ctx.rest.sendMessage(channelIdOf(body.chatId), body.body);
-      return c.json({ sent: true, messageId: (msg as any)?.id ?? null });
-    } catch (err) {
-      return c.json({ error: errorText(err) }, 502);
-    }
-  });
-
-  app.patch("/agents/:id/messages/:channelId/:messageId", async (c) => {
-    const ctx = findContext(contexts, c.req.param("id"));
-    if (!ctx) return c.json({ error: "not found" }, 404);
-    if (bearer(c.req.raw) !== ctx.token) return c.json({ error: "unauthorized" }, 401);
-    const body = await c.req.json().catch(() => null);
-    if (typeof body !== "object" || body === null) return c.json({ error: "bad body" }, 400);
-    try {
-      await ctx.rest.editMessage(c.req.param("channelId"), c.req.param("messageId"), body as { content?: string; components?: unknown });
-      return c.json({ edited: true });
-    } catch (err) {
-      return c.json({ error: errorText(err) }, 502);
-    }
-  });
-
-  app.post("/agents/:id/react", async (c) => {
-    const ctx = findContext(contexts, c.req.param("id"));
-    if (!ctx) return c.json({ error: "not found" }, 404);
-    if (bearer(c.req.raw) !== ctx.token) return c.json({ error: "unauthorized" }, 401);
-    const body = await c.req.json().catch(() => null);
-    if (typeof body !== "object" || body === null) return c.json({ error: "bad body" }, 400);
-    const { channelId, messageId, emoji } = body as Record<string, unknown>;
-    if (typeof channelId !== "string" || typeof messageId !== "string" || typeof emoji !== "string") {
-      return c.json({ error: "requires { channelId, messageId, emoji }" }, 400);
-    }
-    try {
-      await ctx.rest.addReaction(channelId, messageId, emoji);
-      return c.json({ reacted: true });
-    } catch (err) {
-      return c.json({ error: errorText(err) }, 502);
-    }
-  });
-
-  app.post("/agents/:id/typing", async (c) => {
-    const ctx = findContext(contexts, c.req.param("id"));
-    if (!ctx) return c.json({ error: "not found" }, 404);
-    if (bearer(c.req.raw) !== ctx.token) return c.json({ error: "unauthorized" }, 401);
-    const body = await c.req.json().catch(() => null);
-    if (typeof body !== "object" || body === null) return c.json({ error: "bad body" }, 400);
-    const { channelId } = body as Record<string, unknown>;
-    if (typeof channelId !== "string") return c.json({ error: "requires { channelId }" }, 400);
-    try {
-      await ctx.rest.triggerTyping(channelId);
-      return c.json({ ok: true });
-    } catch (err) {
-      return c.json({ error: errorText(err) }, 502);
-    }
-  });
-
-  app.post("/agents/:id/work", async (c) => {
-    const ctx = findContext(contexts, c.req.param("id"));
-    if (!ctx) return c.json({ error: "not found" }, 404);
-    if (bearer(c.req.raw) !== ctx.token) return c.json({ error: "unauthorized" }, 401);
-    const body = await c.req.json().catch(() => null);
-    if (typeof body !== "object" || body === null) return c.json({ error: "bad body" }, 400);
-    const { channelId, requestId } = body as Record<string, unknown>;
-    if (typeof channelId !== "string" || typeof requestId !== "string") {
-      return c.json({ error: "requires { channelId, requestId }" }, 400);
-    }
-    ctx.typingScopes?.start(channelId, requestId);
-    return c.json({ ok: true });
-  });
-
-  app.post("/agents/:id/done", async (c) => {
-    const ctx = findContext(contexts, c.req.param("id"));
-    if (!ctx) return c.json({ error: "not found" }, 404);
-    if (bearer(c.req.raw) !== ctx.token) return c.json({ error: "unauthorized" }, 401);
-    const body = await c.req.json().catch(() => null);
-    if (typeof body !== "object" || body === null) return c.json({ error: "bad body" }, 400);
-    const { requestId, channelId } = body as Record<string, unknown>;
-    if (typeof requestId !== "string") return c.json({ error: "requires { requestId }" }, 400);
-    if (ctx.typingScopes) ctx.typingScopes.stop(typeof channelId === "string" ? channelId : "", requestId);
-    return c.json({ ok: true });
-  });
+  for (const ctx of contexts) {
+    const basePath = `/agents/${ctx.id}`;
+    app.get(`${basePath}/health`, (c) => {
+      const denied = authFailure(c, ctx);
+      if (denied) return denied;
+      return c.json({ ok: true, id: ctx.id, version, sha, ...ctx.health() });
+    });
+    registerAgentRoutes(app, ctx, { basePath, sendLabel: "/agents/:id/send" });
+  }
 
   return app;
 }
