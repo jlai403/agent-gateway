@@ -53,7 +53,8 @@ describe("event mode: raw dispatches are forwarded to the consumer", () => {
     const consumerPort = consumer.port!;
 
     const configPath = join(tmpdir(), `agent-gateway-event-${Date.now()}.yaml`);
-    writeFileSync(configPath, `discord:
+    writeFileSync(configPath, `id: deal
+discord:
   tokenEnv: DISCORD_BOT_TOKEN
   applicationIdEnv: DISCORD_APPLICATION_ID
   intents: [GUILDS, GUILD_MESSAGE_REACTIONS]
@@ -85,6 +86,8 @@ logging:
 `);
 
     const appPort = freePort();
+    const publicPort = freePort();
+    const dbPath = join(tmpdir(), `agent-gateway-event-db-${Date.now()}.db`);
     const lines: string[] = [];
     const proc = Bun.spawn([process.execPath, "src/index.ts"], {
       cwd: GATEWAY_DIR, stdout: "pipe", stderr: "pipe",
@@ -93,8 +96,9 @@ logging:
         DISCORD_BOT_TOKEN: BOT_TOKEN,
         GATEWAY_TOKEN: GATEWAY_TOKEN,
         DISCORD_APPLICATION_ID: "app1",
-        PORT: String(appPort),
-        GATEWAY_CONFIG: configPath,
+        GATEWAY_DB: dbPath,
+        INTERNAL_PORT: String(appPort),
+        PUBLIC_PORT: String(publicPort),
         DISCORD_GATEWAY_URL: `ws://127.0.0.1:${mock.port}/`,
         DISCORD_API_BASE: `http://127.0.0.1:${rest.port}`,
         LOG_LEVEL: "info",
@@ -107,6 +111,13 @@ logging:
       try { if ((await fetch(`http://127.0.0.1:${appPort}/health`)).ok) break; } catch {}
       await Bun.sleep(50);
     }
+    const imported = Bun.spawn([process.execPath, "scripts/import.ts", configPath], {
+      cwd: GATEWAY_DIR,
+      stdout: "ignore",
+      stderr: "ignore",
+      env: { PATH: process.env.PATH ?? "", GATEWAY_ADMIN_URL: `http://127.0.0.1:${appPort}` },
+    });
+    expect(await imported.exited).toBe(0);
     await Bun.sleep(500);
     const idDeadline = performance.now() + 5000;
     while (performance.now() < idDeadline && !mock.events.some((e) => e.op === 2)) await Bun.sleep(50);

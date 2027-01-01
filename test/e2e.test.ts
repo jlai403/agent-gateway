@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { writeFileSync, unlinkSync } from "node:fs";
+import { rmSync, writeFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -100,7 +100,8 @@ function parseBody(raw: string): unknown {
 
 function writeE2eConfig(workerPort: number): string {
   const path = join(tmpdir(), `agent-gateway-e2e-${Date.now()}-${Math.random().toString(36).slice(2)}.yaml`);
-  const yaml = `discord:
+  const yaml = `id: alpha
+discord:
   tokenEnv: DISCORD_BOT_TOKEN
   applicationIdEnv: DISCORD_APPLICATION_ID
   intents: [GUILDS, GUILD_MESSAGES, MESSAGE_CONTENT]
@@ -136,7 +137,9 @@ logging:
 
 function startSidecar(opts: { mockPort: number; restPort: number; workerPort: number }) {
   const appPort = freePort();
+  const publicPort = freePort();
   const configPath = writeE2eConfig(opts.workerPort);
+  const dbPath = join(tmpdir(), `agent-gateway-e2e-${Date.now()}-${Math.random().toString(36).slice(2)}.db`);
   const proc = Bun.spawn([process.execPath, "src/index.ts"], {
     cwd: GATEWAY_DIR,
     stdout: "pipe",
@@ -145,8 +148,9 @@ function startSidecar(opts: { mockPort: number; restPort: number; workerPort: nu
       PATH: process.env.PATH ?? "",
       DISCORD_BOT_TOKEN: BOT_TOKEN,
       GATEWAY_TOKEN: GATEWAY_TOKEN,
-      PORT: String(appPort),
-      GATEWAY_CONFIG: configPath,
+      GATEWAY_DB: dbPath,
+      INTERNAL_PORT: String(appPort),
+      PUBLIC_PORT: String(publicPort),
       DISCORD_GATEWAY_URL: `ws://127.0.0.1:${opts.mockPort}/`,
       DISCORD_API_BASE: `http://127.0.0.1:${opts.restPort}`,
       LOG_LEVEL: "info",
@@ -155,7 +159,7 @@ function startSidecar(opts: { mockPort: number; restPort: number; workerPort: nu
   const lines: string[] = [];
   void drain(proc.stdout, lines);
   void drain(proc.stderr, lines);
-  return { proc, lines, appPort, configPath };
+  return { proc, lines, appPort, publicPort, configPath, dbPath };
 }
 
 type Sidecar = ReturnType<typeof startSidecar>;
@@ -223,6 +227,14 @@ function startHarness(stubMode: StubMode): Harness {
       5000,
       () => `sidecar /health on :${sidecar.appPort}; lines: ${sidecarLines()}`,
     );
+    const imported = Bun.spawn([process.execPath, "scripts/import.ts", sidecar.configPath], {
+      cwd: GATEWAY_DIR,
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { PATH: process.env.PATH ?? "", GATEWAY_ADMIN_URL: `http://127.0.0.1:${sidecar.appPort}` },
+    });
+    const [importOut, importErr] = await Promise.all([new Response(imported.stdout).text(), new Response(imported.stderr).text()]);
+    if ((await imported.exited) !== 0) throw new Error(`import failed: ${importOut} ${importErr}`);
     await waitFor(
       () => mock.events.some((e) => e.op === OP_IDENTIFY),
       5000,
@@ -240,6 +252,7 @@ function startHarness(stubMode: StubMode): Harness {
     sidecar.proc.kill();
     await sidecar.proc.exited;
     try { unlinkSync(sidecar.configPath); } catch { /* best effort */ }
+    for (const suffix of ["", "-wal", "-shm"]) rmSync(sidecar.dbPath + suffix, { force: true });
     await mock.close();
     await rest.close();
     await worker.close();
@@ -364,7 +377,7 @@ describe("gateway e2e — the real sidecar (src/index.ts) against a mock Discord
     const h = startHarness({ status: 200 });
     await h.ready();
 
-    const res = await fetch(`http://127.0.0.1:${h.sidecar.appPort}/send`, {
+    const res = await fetch(`http://127.0.0.1:${h.sidecar.appPort}/agents/alpha/send`, {
       method: "POST",
       headers: { Authorization: `Bearer ${GATEWAY_TOKEN}`, "Content-Type": "application/json" },
       body: JSON.stringify({ chatId: "discord:c9", body: "time for a feed" }),

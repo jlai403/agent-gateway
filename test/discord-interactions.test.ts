@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { generateKeyPairSync, sign } from "node:crypto";
 
-import { createApp } from "../src/app";
+import { createPublicInteractionsApp, type MultiAgentContext } from "../src/app";
 import { createDiscordInteractionHandler, type DiscordInteractionHandlerDeps, type DiscordInteractions } from "../src/discord/interactions";
 import type { DiscordRest } from "../src/discord/rest";
 import { setLogSink } from "../src/log";
@@ -19,11 +19,22 @@ function workerFor(fetchImpl: typeof fetch, timeoutMs = 1000): WorkerClient {
   return new WorkerClient({ baseUrl: "http://consumer:8080", token: "tok", timeoutMs, fetchImpl });
 }
 
+function interactionsApp(interactions: DiscordInteractions) {
+  const context: MultiAgentContext = {
+    id: "alpha",
+    token: TOKEN,
+    rest: restStub(),
+    interactions,
+    health: () => ({ socket: "ready", status: "ready", intents: 1, stt: false, worker: "http://worker", botId: "x" }),
+  };
+  return createPublicInteractionsApp([context]);
+}
+
 function makeInteractions(
   hex: string,
   extra: Partial<DiscordInteractionHandlerDeps> & { host?: string; path?: string } = {},
 ): DiscordInteractions {
-  const { host, path = "/interactions", ...handler } = extra;
+  const { host = "x", path = "/interactions", ...handler } = extra;
   return {
     route: { host, path },
     handle: createDiscordInteractionHandler({
@@ -58,7 +69,7 @@ describe("interactions", () => {
     const { hex, privateKey } = makeKeys();
     const body = JSON.stringify({ type: 1 });
     const { sig, ts } = signBody(privateKey, body);
-    const app = createApp({ rest: restStub(), token: TOKEN, interactions: makeInteractions(hex) });
+    const app = interactionsApp(makeInteractions(hex));
     const res = await app.fetch(new Request("http://x/interactions", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Signature-Ed25519": sig, "X-Signature-Timestamp": ts },
@@ -71,7 +82,7 @@ describe("interactions", () => {
   test("bad signature → 401", async () => {
     const { hex } = makeKeys();
     const body = JSON.stringify({ type: 1 });
-    const app = createApp({ rest: restStub(), token: TOKEN, interactions: makeInteractions(hex) });
+    const app = interactionsApp(makeInteractions(hex));
     const res = await app.fetch(new Request("http://x/interactions", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Signature-Ed25519": "00".repeat(64), "X-Signature-Timestamp": String(Math.floor(Date.now() / 1000)) },
@@ -82,7 +93,7 @@ describe("interactions", () => {
 
   test("missing signature → 401", async () => {
     const { hex } = makeKeys();
-    const app = createApp({ rest: restStub(), token: TOKEN, interactions: makeInteractions(hex) });
+    const app = interactionsApp(makeInteractions(hex));
     const res = await app.fetch(new Request("http://x/interactions", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: 1 }),
     }));
@@ -95,7 +106,7 @@ describe("interactions", () => {
     const oldTs = String(Math.floor(Date.now() / 1000) - 600);
     const msg = Buffer.from(oldTs + body);
     const sig = sign(null, msg, privateKey).toString("hex");
-    const app = createApp({ rest: restStub(), token: TOKEN, interactions: makeInteractions(hex) });
+    const app = interactionsApp(makeInteractions(hex));
     const res = await app.fetch(new Request("http://x/interactions", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Signature-Ed25519": sig, "X-Signature-Timestamp": oldTs },
@@ -110,7 +121,7 @@ describe("interactions", () => {
     const { sig, ts } = signBody(privateKey, body);
     const fetchImpl = (async () => new Response(JSON.stringify({ type: 9, data: { custom_id: "deal:prefs:kw", title: "Kw", components: [] } }), { status: 200 })) as unknown as typeof fetch;
     const deps = makeInteractions(hex, { deferWindowMs: 200, worker: workerFor(fetchImpl) });
-    const app = createApp({ rest: restStub(), token: TOKEN, interactions: deps });
+    const app = interactionsApp(deps);
     const res = await app.fetch(new Request("http://x/interactions", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Signature-Ed25519": sig, "X-Signature-Timestamp": ts },
@@ -127,7 +138,7 @@ describe("interactions", () => {
     const { sig, ts } = signBody(privateKey, body);
     const fetchImpl = (async () => { await Bun.sleep(200); return new Response(JSON.stringify({ type: 9, data: { custom_id: "deal:prefs:kw", title: "Kw", components: [] } }), { status: 200 }); }) as unknown as typeof fetch;
     const deps = makeInteractions(hex, { deferWindowMs: 50, worker: workerFor(fetchImpl) });
-    const app = createApp({ rest: restStub(), token: TOKEN, interactions: deps });
+    const app = interactionsApp(deps);
     const res = await app.fetch(new Request("http://x/interactions", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Signature-Ed25519": sig, "X-Signature-Timestamp": ts },
@@ -147,7 +158,7 @@ describe("interactions", () => {
     try {
       const fetchImpl = (async () => new Response("boom", { status: 500 })) as unknown as typeof fetch;
       const deps = makeInteractions(hex, { worker: workerFor(fetchImpl) });
-      const app = createApp({ rest: restStub(), token: TOKEN, interactions: deps });
+      const app = interactionsApp(deps);
       await app.fetch(new Request("http://x/interactions", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Signature-Ed25519": sig, "X-Signature-Timestamp": ts },
@@ -174,7 +185,7 @@ describe("interactions", () => {
       },
     };
     const deps = makeInteractions(hex, { worker, rest });
-    const app = createApp({ rest: restStub(), token: TOKEN, interactions: deps });
+    const app = interactionsApp(deps);
     const res = await app.fetch(new Request("http://x/interactions", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Signature-Ed25519": sig, "X-Signature-Timestamp": ts },
@@ -192,7 +203,7 @@ describe("interactions", () => {
     const { hex, privateKey } = makeKeys();
     const body = JSON.stringify({ type: 2, data: { custom_id: "nanny:prefs" }, token: "tok123" });
     const { sig, ts } = signBody(privateKey, body);
-    const app = createApp({ rest: restStub(), token: TOKEN, interactions: makeInteractions(hex) });
+    const app = interactionsApp(makeInteractions(hex));
     const res = await app.fetch(new Request("http://x/interactions", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Signature-Ed25519": sig, "X-Signature-Timestamp": ts },

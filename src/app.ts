@@ -5,23 +5,19 @@ import { classifyMessage, type InboundMessage, type MessageFilter, DEFAULT_MESSA
 import { startTypingTicker } from "./discord/typing";
 import { TypingScopes } from "./discord/typing-scopes";
 import type { DiscordInteractions } from "./discord/interactions";
+import { ConflictError, ValidationError } from "./errors";
 import type { Logger } from "./log";
+import { getOpenApiDocument } from "./openapi";
+import type { AgentAdmin, AgentContextSource, AgentDocument } from "./registry";
+import type { AgentRecord } from "./store";
 import type { Transcriber } from "./stt";
 import type { WorkerClient } from "./worker-client";
 
 const CHAT_ID_PREFIX = "discord:";
 
-export type AppDeps = {
-  rest: DiscordRest;
-  token: string;
-  version?: string;
-  sttConfigured?: boolean;
-  typingScopes?: TypingScopes;
-  interactions?: DiscordInteractions;
-};
-
 export type AgentHealth = {
   socket: string;
+  status?: string;
   intents: number;
   stt: boolean;
   worker: string;
@@ -39,14 +35,12 @@ export type MultiAgentContext = {
 
 export type MultiAppOptions = {
   version?: string;
+  admin?: AgentAdmin;
 };
+
+type ContextSource = MultiAgentContext[] | AgentContextSource;
 
 type RouteContext = Pick<MultiAgentContext, "token" | "rest" | "typingScopes">;
-
-type RouteOptions = {
-  basePath?: string;
-  sendLabel?: string;
-};
 
 function bearer(request: Request): string {
   const auth = request.headers.get("Authorization") ?? "";
@@ -67,15 +61,54 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function registerAgentRoutes(app: Hono, ctx: RouteContext, opts: RouteOptions = {}): void {
-  const basePath = opts.basePath ?? "";
-  const sendLabel = opts.sendLabel ?? `${basePath}/send`;
+function contextList(source: ContextSource): MultiAgentContext[] {
+  return Array.isArray(source) ? source : source.list();
+}
 
-  app.post(`${basePath}/send`, async (c) => {
+function contextGet(source: ContextSource, id: string): MultiAgentContext | undefined {
+  if (!Array.isArray(source)) return source.get(id);
+  return source.find((ctx) => ctx.id === id);
+}
+
+function isAgentAdmin(value: unknown): value is AgentAdmin {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as Partial<AgentAdmin>;
+  return (
+    typeof candidate.listAgents === "function" &&
+    typeof candidate.getAgent === "function" &&
+    typeof candidate.putAgent === "function" &&
+    typeof candidate.deleteAgent === "function" &&
+    typeof candidate.importAgents === "function"
+  );
+}
+
+function agentContext(c: Context, source: ContextSource): MultiAgentContext | undefined {
+  return contextGet(source, c.req.param("id") ?? "");
+}
+
+function serializeRecord(record: AgentRecord): AgentDocument {
+  return {
+    id: record.id,
+    config: record.config,
+    createdAt: record.createdAt.toISOString(),
+    updatedAt: record.updatedAt.toISOString(),
+  };
+}
+
+function adminError(c: Context, err: unknown): Response {
+  if (err instanceof ValidationError) return c.json({ error: err.message }, 400);
+  if (err instanceof ConflictError) return c.json({ error: err.message }, 409);
+  return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+}
+
+function registerAgentRoutes(app: Hono, source: ContextSource): void {
+  app.post("/agents/:id/send", async (c) => {
+    const ctx = agentContext(c, source);
+    if (!ctx) return c.json({ error: "not found" }, 404);
     const denied = authFailure(c, ctx);
     if (denied) return denied;
     const body = await readBody(c);
-    if (!isSendBody(body)) return c.json({ error: `POST ${sendLabel} requires { chatId, body }` }, 400);
+    if (!isSendBody(body)) return c.json({ error: "POST /agents/:id/send requires { chatId, body }" }, 400);
     try {
       const msg = await ctx.rest.sendMessage(channelIdOf(body.chatId), body.body);
       return c.json({ sent: true, messageId: (msg as { id?: string })?.id ?? null });
@@ -84,7 +117,9 @@ function registerAgentRoutes(app: Hono, ctx: RouteContext, opts: RouteOptions = 
     }
   });
 
-  app.patch(`${basePath}/messages/:channelId/:messageId`, async (c) => {
+  app.patch("/agents/:id/messages/:channelId/:messageId", async (c) => {
+    const ctx = agentContext(c, source);
+    if (!ctx) return c.json({ error: "not found" }, 404);
     const denied = authFailure(c, ctx);
     if (denied) return denied;
     const body = await readBody(c);
@@ -97,7 +132,9 @@ function registerAgentRoutes(app: Hono, ctx: RouteContext, opts: RouteOptions = 
     }
   });
 
-  app.post(`${basePath}/react`, async (c) => {
+  app.post("/agents/:id/react", async (c) => {
+    const ctx = agentContext(c, source);
+    if (!ctx) return c.json({ error: "not found" }, 404);
     const denied = authFailure(c, ctx);
     if (denied) return denied;
     const body = await readBody(c);
@@ -114,7 +151,9 @@ function registerAgentRoutes(app: Hono, ctx: RouteContext, opts: RouteOptions = 
     }
   });
 
-  app.post(`${basePath}/typing`, async (c) => {
+  app.post("/agents/:id/typing", async (c) => {
+    const ctx = agentContext(c, source);
+    if (!ctx) return c.json({ error: "not found" }, 404);
     const denied = authFailure(c, ctx);
     if (denied) return denied;
     const body = await readBody(c);
@@ -129,7 +168,9 @@ function registerAgentRoutes(app: Hono, ctx: RouteContext, opts: RouteOptions = 
     }
   });
 
-  app.post(`${basePath}/work`, async (c) => {
+  app.post("/agents/:id/work", async (c) => {
+    const ctx = agentContext(c, source);
+    if (!ctx) return c.json({ error: "not found" }, 404);
     const denied = authFailure(c, ctx);
     if (denied) return denied;
     const body = await readBody(c);
@@ -142,7 +183,9 @@ function registerAgentRoutes(app: Hono, ctx: RouteContext, opts: RouteOptions = 
     return c.json({ ok: true });
   });
 
-  app.post(`${basePath}/done`, async (c) => {
+  app.post("/agents/:id/done", async (c) => {
+    const ctx = agentContext(c, source);
+    if (!ctx) return c.json({ error: "not found" }, 404);
     const denied = authFailure(c, ctx);
     if (denied) return denied;
     const body = await readBody(c);
@@ -154,30 +197,51 @@ function registerAgentRoutes(app: Hono, ctx: RouteContext, opts: RouteOptions = 
   });
 }
 
-export function createApp(deps: AppDeps): Hono {
-  const app = new Hono();
+function registerAdminRoutes(app: Hono, admin: AgentAdmin): void {
+  app.get("/admin/openapi.json", (c) => c.json(getOpenApiDocument()));
 
-  app.get("/health", (c) =>
-    c.json({ ok: true, version: deps.version ?? "dev", sha: process.env.GIT_SHA ?? null, stt: deps.sttConfigured === true }),
-  );
+  app.get("/admin/agents", (c) => c.json({ agents: admin.listAgents().map(serializeRecord) }));
 
-  registerAgentRoutes(app, {
-    token: deps.token,
-    rest: deps.rest,
-    typingScopes: deps.typingScopes,
+  app.get("/admin/agents/:id", (c) => {
+    const record = admin.getAgent(c.req.param("id"));
+    if (!record) return c.json({ error: "not found" }, 404);
+    return c.json(serializeRecord(record));
   });
 
-  if (deps.interactions) {
-    app.post(deps.interactions.route.path, async (c) => {
-      const res = await deps.interactions!.handle(c.req.raw);
-      return res;
-    });
-  }
+  app.put("/admin/agents/:id", async (c) => {
+    const body = await readBody(c);
+    if (body === null) return c.json({ error: "invalid JSON body" }, 400);
+    try {
+      const result = await admin.putAgent(c.req.param("id"), body);
+      return c.json(serializeRecord(result.record), result.created ? 201 : 200);
+    } catch (err) {
+      return adminError(c, err);
+    }
+  });
 
-  return app;
+  app.delete("/admin/agents/:id", async (c) => {
+    try {
+      const deleted = await admin.deleteAgent(c.req.param("id"));
+      if (!deleted) return c.json({ error: "not found" }, 404);
+      return c.json({ deleted: true, id: c.req.param("id") });
+    } catch (err) {
+      return adminError(c, err);
+    }
+  });
+
+  app.post("/admin/import", async (c) => {
+    const body = await readBody(c);
+    if (body === null) return c.json({ error: "invalid JSON body" }, 400);
+    try {
+      const records = await admin.importAgents(body);
+      return c.json({ imported: records.map((record) => record.id), agents: records.map(serializeRecord) });
+    } catch (err) {
+      return adminError(c, err);
+    }
+  });
 }
 
-export function createMultiAgentApp(contexts: MultiAgentContext[], opts: MultiAppOptions = {}): Hono {
+export function createMultiAgentApp(source: ContextSource, opts: MultiAppOptions = {}): Hono {
   const app = new Hono();
   const version = opts.version ?? "dev";
   const sha = process.env.GIT_SHA ?? null;
@@ -187,31 +251,33 @@ export function createMultiAgentApp(contexts: MultiAgentContext[], opts: MultiAp
       ok: true,
       version,
       sha,
-      agents: contexts.map((ctx) => ({ id: ctx.id, ...ctx.health() })),
+      agents: contextList(source).map((ctx) => ({ id: ctx.id, ...ctx.health() })),
     }),
   );
 
-  for (const ctx of contexts) {
-    const basePath = `/agents/${ctx.id}`;
-    app.get(`${basePath}/health`, (c) => {
-      const denied = authFailure(c, ctx);
-      if (denied) return denied;
-      return c.json({ ok: true, id: ctx.id, version, sha, ...ctx.health() });
-    });
-    registerAgentRoutes(app, ctx, { basePath, sendLabel: "/agents/:id/send" });
-  }
+  const admin = opts.admin ?? (isAgentAdmin(source) ? source : undefined);
+  if (admin) registerAdminRoutes(app, admin);
+
+  app.get("/agents/:id/health", (c) => {
+    const ctx = agentContext(c, source);
+    if (!ctx) return c.json({ error: "not found" }, 404);
+    const denied = authFailure(c, ctx);
+    if (denied) return denied;
+    return c.json({ ok: true, id: ctx.id, version, sha, ...ctx.health() });
+  });
+  registerAgentRoutes(app, source);
 
   return app;
 }
 
-export function createPublicInteractionsApp(contexts: MultiAgentContext[]): Hono {
+export function createPublicInteractionsApp(source: ContextSource): Hono {
   const app = new Hono();
 
   app.all("*", async (c) => {
     const url = new URL(c.req.url);
     const host = (c.req.header("host") ?? url.host).split(":")[0].toLowerCase();
     const path = url.pathname;
-    const ctx = contexts.find((candidate) => {
+    const ctx = contextList(source).find((candidate) => {
       const route = candidate.interactions?.route;
       return route !== undefined && route.host?.toLowerCase() === host && route.path === path;
     });
