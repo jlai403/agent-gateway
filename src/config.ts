@@ -83,9 +83,8 @@ const CommandSchema = z
 
 const LoggingSchema = z
   .object({
-    format: z.enum(["json", "text"]).default("json"),
-    level: z.enum(["debug", "info", "warn", "error"]).default("info"),
-    shipUrl: z.string().url().nullable().default(null),
+    level: z.enum(["debug", "info", "warn", "error"]).optional(),
+    ship: z.boolean().default(false),
   })
   .strict();
 
@@ -119,20 +118,20 @@ const ConfigSchema = z
       .optional(),
     commands: z.array(CommandSchema).default([]),
     typing: z.object({ enabled: z.boolean().default(true), intervalMs: z.number().int().positive().default(8000) }).strict().default({ enabled: true, intervalMs: 8000 }),
-    logging: LoggingSchema.default({ format: "json", level: "info", shipUrl: null }),
+    logging: LoggingSchema.default({ ship: false } as any),
   })
   .strict();
 
 export type GatewayConfig = z.infer<typeof ConfigSchema>;
 export type AgentConfig = GatewayConfig & { id: string };
 
-function resolveEnv(name: string): string {
+export function resolveEnv(name: string): string {
   const v = process.env[name];
   if (!v) throw new Error(`config references env "${name}" but it is not set`);
   return v;
 }
 
-export function loadConfig(path: string): GatewayConfig {
+function parseConfigFile(path: string): GatewayConfig {
   let raw: unknown;
   try {
     raw = parseYaml(readFileSync(path, "utf8"));
@@ -179,26 +178,22 @@ export function loadAgentConfigs(path: string): AgentConfig[] {
   if (files.length === 0) throw new Error(`no agent configs found in ${path}`);
 
   const agents: AgentConfig[] = files.map((file) => {
-    const cfg = loadConfig(file);
+    const cfg = parseConfigFile(file);
     if (directory && !cfg.id) throw new Error(`invalid config ${file}: id is required in a config directory`);
     return { ...cfg, id: cfg.id ?? "default" };
   });
 
-  if (agents.length > 1 || directory) {
-    const ids = new Set<string>();
-    for (const agent of agents) {
-      if (ids.has(agent.id)) throw new Error(`duplicate agent id "${agent.id}"`);
-      ids.add(agent.id);
-    }
-    const tokens = new Map<string, string>();
-    for (const agent of agents) {
-      const token = secret(agent, agent.discord.tokenEnv);
-      const previous = tokens.get(token);
-      if (previous) throw new Error(`agents "${previous}" and "${agent.id}" share a Discord bot token`);
-      tokens.set(token, agent.id);
-      if (agent.interactions.enabled && !agent.interactions.host) {
-        throw new Error(`invalid config for agent "${agent.id}": interactions.enabled requires interactions.host`);
-      }
+  const ids = new Set<string>();
+  const tokens = new Map<string, string>();
+  for (const agent of agents) {
+    if (ids.has(agent.id)) throw new Error(`duplicate agent id "${agent.id}"`);
+    ids.add(agent.id);
+    const token = resolveEnv(agent.discord.tokenEnv);
+    const previous = tokens.get(token);
+    if (previous) throw new Error(`agents "${previous}" and "${agent.id}" share a Discord bot token`);
+    tokens.set(token, agent.id);
+    if (directory && agent.interactions.enabled && !agent.interactions.host) {
+      throw new Error(`invalid config for agent "${agent.id}": interactions.enabled requires interactions.host`);
     }
   }
 
@@ -209,15 +204,4 @@ export function intentsFrom(cfg: GatewayConfig): number {
   return cfg.discord.intents.reduce((acc, name) => acc | INTENT_BITS[name], 0);
 }
 
-export function secret(cfg: GatewayConfig, envName: string): string {
-  return resolveEnv(envName);
-}
 
-export function redacted(cfg: GatewayConfig): unknown {
-  return {
-    ...cfg,
-    discord: { ...cfg.discord, tokenEnv: `<${cfg.discord.tokenEnv}>`, applicationIdEnv: `<${cfg.discord.applicationIdEnv}>`, publicKeyEnv: cfg.discord.publicKeyEnv ? `<${cfg.discord.publicKeyEnv}>` : undefined },
-    inbound: { ...cfg.inbound, authEnv: `<${cfg.inbound.authEnv}>` },
-    message: { ...cfg.message, audio: { ...cfg.message.audio, endpointEnv: cfg.message.audio.endpointEnv ? `<${cfg.message.audio.endpointEnv}>` : undefined } },
-  };
-}

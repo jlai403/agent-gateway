@@ -39,6 +39,5 @@ typing:
   intervalMs: 8000
 
 logging:
-  format: json
   level: info
-  shipUrl: http://nanny:8080
+  ship: true

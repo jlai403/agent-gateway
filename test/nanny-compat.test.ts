@@ -69,9 +69,7 @@ typing:
   enabled: true
   intervalMs: 8000
 logging:
-  format: json
   level: info
-  shipUrl: null
 `;
   writeFileSync(path, yaml);
   // STT endpoint is injected via env, not the file, to keep the file secret-free.
@@ -222,9 +220,7 @@ typing:
   enabled: true
   intervalMs: 8000
 logging:
-  format: json
   level: info
-  shipUrl: null
 `;
     writeFileSync(configPath, yaml);
     const appPort = freePort();

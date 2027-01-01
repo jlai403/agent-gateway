@@ -128,9 +128,7 @@ typing:
   enabled: true
   intervalMs: 8000
 logging:
-  format: json
   level: info
-  shipUrl: null
 `;
   writeFileSync(path, yaml);
   return path;
